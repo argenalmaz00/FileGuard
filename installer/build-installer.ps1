@@ -12,6 +12,19 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 
+# Single source of the application version: [workspace.package] version in Cargo.toml.
+$inWorkspacePackage = $false
+$appVersion = $null
+foreach ($line in (Get-Content (Join-Path $root 'Cargo.toml') -Encoding UTF8)) {
+    $trim = $line.Trim()
+    if ($trim -match '^\[(.+)\]$') { $inWorkspacePackage = ($Matches[1] -eq 'workspace.package'); continue }
+    if ($inWorkspacePackage -and $trim -match '^version\s*=\s*"([^"]+)"') { $appVersion = $Matches[1]; break }
+}
+if (-not $appVersion -or $appVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Не удалось определить версию приложения из Cargo.toml ([workspace.package] version)"
+}
+Write-Host "== FileGuard $appVersion"
+
 if (-not $SkipBuild) {
     Write-Host '== cargo build --release (service, gui)'
     & cargo build --release -p fileguard-service -p fileguard-gui
@@ -48,7 +61,7 @@ Write-Host "Driver signer: $($cer.Subject) [$($cer.Thumbprint)]"
 
 $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
 if (-not (Test-Path -LiteralPath $iscc)) { throw "ISCC.exe not found at $iscc" }
-& $iscc (Join-Path $PSScriptRoot 'FileGuard.iss')
+& $iscc "/DAppVersion=$appVersion" (Join-Path $PSScriptRoot 'FileGuard.iss')
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
 Get-ChildItem (Join-Path $PSScriptRoot 'output') -Filter 'FileGuard-Setup-*.exe' |

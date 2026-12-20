@@ -36,9 +36,11 @@
 | `crates\fileguard-service\` | Служба Windows `FileGuardService` (режим разработки `--console`): SQLite, воркер, IPC, разрешение SID→имя, ACL |
 | `crates\fileguard-gui\` | Графический интерфейс (eframe/egui): Обзор, Защищённые файлы, Правила доступа, Мониторинг, Статистика, История событий, Настройки; значок из эмблемы (`assets\fileguard.ico`), системный трей (`src\tray.rs`) и звуковой сигнал (`assets\alert.wav`) встроены в бинарник |
 | `installer\` | Установщик Inno Setup 6 (`FileGuard.iss`), скрипты установки драйвера и службы, сборка `build-installer.ps1` |
-| `tools\` | Вспомогательные скрипты: `make_icon.py` — генерация `fileguard.ico` и `icon_64.rgba` из эмблемы PNG (Pillow) |
+| `tools\` | Вспомогательные скрипты: `make_icon.py` — генерация `fileguard.ico` и `icon_64.rgba` из эмблемы PNG (Pillow); `bump-version.ps1` — повышение версии приложения |
 | `tests\` | Интеграционные тесты (`run-tests.ps1`), проверки без прав администратора (`nonadmin-checks.ps1`), фикстуры, сценарии в `tests\scenarios\` (в т.ч. демонстрационные `demo-gui.ps1` / `demo-cleanup.ps1`) |
 | `docs\` | Документация: архитектура, драйвер, безопасность, сборка, окружение |
+| `CHANGELOG.md` | История версий; текущая версия — в `Cargo.toml` (`[workspace.package] version`) |
+| `AGENTS.md` | Правила сопровождения: обязательное повышение версии при каждом изменении |
 
 ## Быстрый старт
 
@@ -46,10 +48,19 @@
 
 ```powershell
 # 1. Сборка драйвера (MSBuild + WDK) и Rust-компонентов
-# 2. Установка драйвера, службы и GUI: installer\output\FileGuard-Setup-0.1.0.exe
-#    (тихая установка: FileGuard-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART)
+# 2. Установка драйвера, службы и GUI: installer\output\FileGuard-Setup-<версия>.exe
+#    (тихая установка: FileGuard-Setup-<версия>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART)
 #    либо вручную: installer\install-driver.ps1 + installer\install-service.ps1
 # 3. Демонстрационные правила и фикстуры (по желанию): tests\scenarios\demo-gui.ps1
+```
+
+## Версия
+
+Текущая версия хранится в одном месте — `Cargo.toml` (`[workspace.package] version`); её показывают GUI, служба (метод `ping`) и установщик. **Каждое изменение сопровождается повышением версии** по SemVer (исправление — `patch`, новая возможность — `minor`, несовместимое изменение — `major`) и записью в `CHANGELOG.md`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\bump-version.ps1 -Bump patch   # или -Bump minor|major, либо -Version X.Y.Z
+powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1        # пересборка: FileGuard-Setup-<версия>.exe
 ```
 
 ## Тестирование

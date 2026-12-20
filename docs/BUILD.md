@@ -105,9 +105,9 @@ powershell -ExecutionPolicy Bypass -File tests\scenarios\demo-cleanup.ps1
 powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 ```
 
-Скрипт собирает release-бинарники, копирует их вместе с драйвером, сертификатом и скриптами установки в `installer\payload\`, проверяет, что `.sys` подписан прилагаемым `.cer`, и запускает `ISCC.exe`. Результат — `installer\output\FileGuard-Setup-0.1.0.exe`. Звуковой сигнал (`crates\fileguard-gui\assets\alert.wav`) и значок (`crates\fileguard-gui\assets\fileguard.ico`, ресурс id 1) встраиваются в `fileguard-gui.exe` (первый — через `include_bytes!`, второй — через `rc.exe`/линкер), поэтому в payload отдельными файлами не входят; GUI имеет манифест `asInvoker` (повышение прав — только по кнопке «Запустить от имени администратора»). Для значка установщика `fileguard.ico` дополнительно копируется в `installer\payload\fileguard.ico`: `FileGuard.iss` задаёт `SetupIconFile=payload\fileguard.ico` (значок установщика) и `UninstallDisplayIcon={app}\bin\fileguard-gui.exe` (значок деинсталлятора и «Приложения и возможности»); ярлыки «Пуск» и рабочего стола указывают на exe и получают его встроенный значок.
+Скрипт собирает release-бинарники, копирует их вместе с драйвером, сертификатом и скриптами установки в `installer\payload\`, проверяет, что `.sys` подписан прилагаемым `.cer`, и запускает `ISCC.exe`. Версия приложения читается из `Cargo.toml` (`[workspace.package] version`) и передаётся установщику как `/DAppVersion=<версия>`. Результат — `installer\output\FileGuard-Setup-<версия>.exe`. Звуковой сигнал (`crates\fileguard-gui\assets\alert.wav`) и значок (`crates\fileguard-gui\assets\fileguard.ico`, ресурс id 1) встраиваются в `fileguard-gui.exe` (первый — через `include_bytes!`, второй — через `rc.exe`/линкер), поэтому в payload отдельными файлами не входят; GUI имеет манифест `asInvoker` (повышение прав — только по кнопке «Запустить от имени администратора»). Для значка установщика `fileguard.ico` дополнительно копируется в `installer\payload\fileguard.ico`: `FileGuard.iss` задаёт `SetupIconFile=payload\fileguard.ico` (значок установщика) и `UninstallDisplayIcon={app}\bin\fileguard-gui.exe` (значок деинсталлятора и «Приложения и возможности»); ярлыки «Пуск» и рабочего стола указывают на exe и получают его встроенный значок.
 
-Установка (требует прав администратора): запуск `FileGuard-Setup-0.1.0.exe` (или `FileGuard-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). Установщик:
+Установка (требует прав администратора): запуск `FileGuard-Setup-<версия>.exe` (или `FileGuard-Setup-<версия>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). Установщик:
 
 1. останавливает консольный экземпляр службы и предыдущую `FileGuardService`;
 2. устанавливает драйвер `FileGuardFilter` (тип запуска `system`), добавляет сертификат в `TrustedPublisher` и `Root`;
@@ -117,6 +117,28 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 Шаги [Code] установщика (`RunPs`) запускают PowerShell через `ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe')`; ошибка любого шага прерывает установку (в тихом режиме — записью в `/LOG=<файл>`). Проверка после установки: служба `FileGuardService` в состоянии `RUNNING` (`sc query FileGuardService`), драйвер `FileGuardFilter` — `RUNNING`, RPC `get_overview` возвращает `driver.connected=true`, `driver.abi_version=4`, блокировка и точечные исключения работают.
 
 Удаление: «Параметры → Приложения» или `unins000.exe` в каталоге установки (можно тихо: `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) — останавливает и удаляет службу и драйвер, удаляет сертификат и `C:\ProgramData\FileGuard`.
+
+## Версионирование
+
+Единственный источник версии приложения — `Cargo.toml`:
+
+```toml
+[workspace.package]
+version = "X.Y.Z"   # текущая версия; поднимается tools\bump-version.ps1
+```
+
+Все крейты используют `version.workspace = true`, поэтому GUI и служба получают номер из `CARGO_PKG_VERSION` (GUI показывает его в боковой панели, служба возвращает в ответе `ping` и пишет в журнал при старте). Установщик не хранит собственную копию: `build-installer.ps1` читает версию из `Cargo.toml` и передаёт её ISCC как `/DAppVersion=<версия>`; в `FileGuard.iss` остаётся только запасное значение на случай ручного запуска ISCC.
+
+**Правило: каждое изменение проекта сопровождается повышением версии.** Перед коммитом:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\bump-version.ps1 -Bump patch   # исправление
+powershell -ExecutionPolicy Bypass -File tools\bump-version.ps1 -Bump minor   # новая возможность
+powershell -ExecutionPolicy Bypass -File tools\bump-version.ps1 -Bump major   # несовместимое изменение
+# либо явно: ... -Version 1.2.3
+```
+
+Скрипт обновляет `Cargo.toml`, запасное значение в `installer\FileGuard.iss` и `Cargo.lock` (`cargo update --workspace --offline`). После этого добавьте запись в `CHANGELOG.md` и пересоберите установщик (`installer\build-installer.ps1`) — имя файла и `AppVersion` в «Приложениях и возможностях» будут соответствовать новой версии. Версия драйвера (`FG_ABI_VERSION`) версионируется отдельно и меняется только при изменении ABI.
 
 ## Структура данных
 

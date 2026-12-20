@@ -12,7 +12,11 @@
 ; Each install step is checked and aborts setup on a non-zero exit code.
 
 #define AppName "FileGuard"
-#define AppVersion "0.1.0"
+; build-installer.ps1 передаёт актуальную версию из Cargo.toml через /DAppVersion=...
+; Значение ниже — запасное для ручного запуска ISCC.exe (tools\bump-version.ps1 обновляет и его).
+#ifndef AppVersion
+#define AppVersion "0.2.0"
+#endif
 #define AppPublisher "FileGuard"
 #define ServiceName "FileGuardService"
 
@@ -21,6 +25,9 @@ AppId={{7B2C8B4E-6B9A-4E6E-9C2D-3F5A1D8E4C21}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}
+VersionInfoTextVersion={#AppVersion}
 DefaultDirName={autopf}\FileGuard
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
