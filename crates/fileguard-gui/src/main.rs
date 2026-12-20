@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin,
-    RichText, ScrollArea, Sense, Stroke, TextStyle, Ui, ViewportCommand,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame,
+    Layout, Margin, PointerButton, Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle,
+    Ui, ViewportCommand,
 };
 use fileguard_core::*;
 use fileguard_protocol::paths::normalize_dos_path;
@@ -43,6 +44,22 @@ const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 const AMBER_DARK: Color32 = Color32::from_rgb(88, 64, 16);
 const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
 const VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
+/// Background of the custom (client-side) title bar and its hairline border.
+const TITLEBAR_BG: Color32 = Color32::from_rgb(15, 21, 33);
+const TITLEBAR_LINE: Color32 = Color32::from_rgb(34, 46, 66);
+/// Windows 11-style close button hover / press colours.
+const CLOSE_HOVER: Color32 = Color32::from_rgb(196, 43, 28);
+const CLOSE_PRESSED: Color32 = Color32::from_rgb(160, 32, 24);
+
+// Custom window chrome geometry (logical points).
+/// Height of the custom title bar.
+const TITLEBAR_H: f32 = 36.0;
+/// Width of one caption button (minimize / maximize / close).
+const CAPTION_BTN_W: f32 = 46.0;
+/// Thickness of the invisible resize handles along the window edges.
+const RESIZE_BORDER: f32 = 6.0;
+/// Size of the invisible square resize handles in the window corners.
+const RESIZE_CORNER: f32 = 14.0;
 
 // Geometry and timing of the separate bottom-right notification window.
 const NOTIF_W: f32 = 432.0;
@@ -147,7 +164,7 @@ fn proc_short(path: &str) -> String {
     p.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
 }
 
-/// Clock time `HH:MM` for the tray tooltip/menu.
+/// Clock time `HH:MM` for the tray journal lines.
 fn tray_time(ms: i64) -> String {
     match chrono::DateTime::from_timestamp_millis(ms) {
         Some(dt) => dt.with_timezone(&chrono::Local).format("%H:%M").to_string(),
@@ -157,6 +174,7 @@ fn tray_time(ms: i64) -> String {
 
 /// One compact journal line for the tray tooltip and context menu:
 /// `17:02 Доступ запрещён: node.exe → Cookies`.
+/// (The tray agent builds the final tooltip/menu text from these lines.)
 fn tray_event_line(ev: &EventRecord) -> String {
     let what = if ev.flags & FG_EVENT_FLAG_NEEDS_CONFIRMATION != 0 && ev.acknowledged == 0 {
         "Запрос доступа"
@@ -173,30 +191,36 @@ fn tray_event_line(ev: &EventRecord) -> String {
     )
 }
 
-/// Builds `(status, tooltip, recent_menu_lines)` for the tray icon from the
-/// current snapshot: protection status plus the latest journal entries.
-fn tray_content(s: &Snapshot) -> (String, String, Vec<String>) {
+/// Builds the tray state (`TrayInfo`) from the current snapshot: protection
+/// status, counters, uptime and the latest journal entries. It is published
+/// to the tray icon every frame; the tray deduplicates identical states.
+fn tray_content(s: &Snapshot, uptime: String) -> tray::TrayInfo {
     let base = if !s.connected {
-        "FileGuard — служба недоступна".to_string()
+        "Служба недоступна"
     } else if !s.overview.protection_enabled {
-        "FileGuard — защита отключена".to_string()
+        "Защита отключена"
     } else {
-        "FileGuard — файлы защищены".to_string()
+        "Файлы защищены"
     };
     let status = if s.connected && !s.overview.pending.is_empty() {
         format!("{base} · запросов: {}", s.overview.pending.len())
     } else {
-        base
+        base.to_string()
     };
-    let events: Vec<String> = s
+    let recent = s
         .overview
         .recent
         .iter()
         .take(8)
         .map(tray_event_line)
         .collect();
-    let tooltip = tray::fit_tooltip(&status, &events, 4);
-    (status, tooltip, events)
+    tray::TrayInfo {
+        status,
+        blocked: s.overview.events_blocked,
+        allowed: s.overview.events_allowed,
+        recent,
+        uptime,
+    }
 }
 
 fn fmt_num(n: i64) -> String {
@@ -241,6 +265,75 @@ fn kind_color(kind: &str) -> (Color32, Color32) {
 
 fn mask_for_editor(mask: u32) -> u32 { mask & FG_ACCESS_ALL }
 
+/// Application emblem: 64x64 straight RGBA, generated from the source PNG by
+/// tools\make_icon.py. It is both the executable icon and the in-app logo.
+const ICON_64: &[u8] = include_bytes!("../assets/icon_64.rgba");
+
+/// Linearly interpolates two opaque colours (`t` in `0.0..=1.0`).
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+}
+
+/// `c` with alpha multiplied by `t` (`0.0..=1.0`), for fade-in/out painting.
+fn fade_color(c: Color32, t: f32) -> Color32 {
+    let a = (t.clamp(0.0, 1.0) * c.a() as f32).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Returns (and caches in egui memory) the texture of the application emblem.
+fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("fg_logo_texture");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON_64);
+    let tex = ctx.load_texture("fg_logo", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+/// Paints the application emblem (aspect ratio preserved) into `rect`.
+fn draw_logo_at(painter: &egui::Painter, rect: Rect) {
+    let tex = logo_texture(painter.ctx());
+    painter.image(
+        tex.id(),
+        rect,
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+/// Allocates a square of `size` points and paints the application emblem there.
+fn draw_logo(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    draw_logo_at(ui.painter(), rect);
+}
+
+/// Applies rounded corners (Windows 11) to the frameless main window through
+/// DWM. Maximized windows must stay square so their corners reach the screen
+/// edges. Silently ignored on older Windows versions (the call just fails).
+fn apply_dwm_corners(hwnd: isize, maximized: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    };
+    let pref: i32 = if maximized { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
+    // SAFETY: `hwnd` is the live top-level window handle of the main viewport;
+    // `pref` is a valid 4-byte DWM_WINDOW_CORNER_PREFERENCE value.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as *mut core::ffi::c_void,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &pref as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reusable widgets
 // ---------------------------------------------------------------------------
@@ -278,6 +371,116 @@ fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
     ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
     let text_pos = egui::pos2(rect.left() + pad.x, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley, fg);
+}
+
+/// Same as [`badge`], but with a coloured status dot before the label. The dot
+/// is part of the same widget, so a wrapping row never separates them.
+fn badge_dot(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, dot: Color32) {
+    let font = FontId::proportional(11.5);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let pad = egui::vec2(8.0, 2.5);
+    let dot_area = 11.0;
+    let size = egui::vec2(galley.size().x + pad.x * 2.0 + dot_area, 17.0 + pad.y * 2.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    ui.painter().circle_filled(
+        egui::pos2(rect.left() + pad.x + 3.0, rect.center().y),
+        3.0,
+        dot,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + pad.x + dot_area, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Custom title bar (client-side window chrome)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptionKind {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// One Windows 11-style caption button with animated hover/press feedback and
+/// a hand-painted glyph (no font glyphs that could be missing). Returns `true`
+/// when the button was clicked.
+fn caption_button(ui: &mut Ui, kind: CaptionKind, maximized: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(CAPTION_BTN_W, TITLEBAR_H), Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+    let pressed = resp.is_pointer_button_down_on();
+
+    // Solid background (the title bar is flat, so compositing by hand keeps
+    // the restore glyph's masking square exactly matched to the button fill).
+    let bg = match kind {
+        CaptionKind::Close => {
+            let target = if pressed { CLOSE_PRESSED } else { CLOSE_HOVER };
+            mix_color(TITLEBAR_BG, target, hover)
+        }
+        _ => {
+            let a = if pressed { 0.16 } else { 0.09 } * hover;
+            mix_color(TITLEBAR_BG, Color32::WHITE, a)
+        }
+    };
+    let painter = ui.painter();
+    if hover > 0.001 {
+        painter.rect_filled(rect, CornerRadius::ZERO, bg);
+    }
+
+    let center = rect.center();
+    let icon_color = match kind {
+        CaptionKind::Close if hover > 0.35 => Color32::WHITE,
+        _ => mix_color(Color32::from_rgb(206, 216, 232), Color32::WHITE, hover),
+    };
+    let stroke = Stroke::new(1.15, icon_color);
+    match kind {
+        CaptionKind::Minimize => {
+            // Crisp 10 px horizontal line, snapped to the pixel grid.
+            let y = center.y.round() - 0.5;
+            painter.line_segment(
+                [egui::pos2(center.x - 5.0, y), egui::pos2(center.x + 5.0, y)],
+                stroke,
+            );
+        }
+        CaptionKind::Maximize if maximized => {
+            // "Restore": two overlapping squares (front one masks the back).
+            let back = Rect::from_center_size(center + egui::vec2(1.4, -1.4), egui::vec2(8.2, 8.2));
+            let front = Rect::from_center_size(center + egui::vec2(-1.4, 1.4), egui::vec2(8.2, 8.2));
+            painter.rect_stroke(back, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            painter.rect_filled(front.expand(0.8), CornerRadius::ZERO, bg);
+            painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+        }
+        CaptionKind::Maximize => {
+            // "Maximize": single square outline.
+            let r = Rect::from_center_size(center, egui::vec2(9.6, 9.6));
+            painter.rect_stroke(r, CornerRadius::same(1), stroke, StrokeKind::Inside);
+        }
+        CaptionKind::Close => {
+            let d = 4.6;
+            painter.line_segment(
+                [center + egui::vec2(-d, -d), center + egui::vec2(d, d)],
+                Stroke::new(1.15, icon_color),
+            );
+            painter.line_segment(
+                [center + egui::vec2(-d, d), center + egui::vec2(d, -d)],
+                Stroke::new(1.15, icon_color),
+            );
+        }
+    }
+
+    let tip = match kind {
+        CaptionKind::Minimize => "Свернуть",
+        CaptionKind::Maximize if maximized => "Восстановить",
+        CaptionKind::Maximize => "Развернуть",
+        CaptionKind::Close => "Закрыть",
+    };
+    resp.on_hover_text(tip).clicked()
 }
 
 fn accent_button(text: &str) -> egui::Button<'static> {
@@ -351,6 +554,42 @@ fn ghost_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_owned()).color(TEXT))
         .fill(Color32::from_rgb(36, 48, 69))
         .corner_radius(CornerRadius::same(7))
+}
+
+/// Decision buttons of one pending request: [Разрешить] [Оставить блокировку]
+/// [В чёрный список]. They are added right-to-left, so the layout must be
+/// `Layout::right_to_left`.
+fn pending_buttons(
+    ui: &mut Ui,
+    allow_ok: bool,
+    deny_ok: bool,
+    allow_tip: &str,
+    deny_tip: &str,
+) -> Option<NotifAction> {
+    let mut action = None;
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let deny = ui.add_enabled(deny_ok, danger_button("В чёрный список"));
+    if deny.clicked() {
+        action = Some(NotifAction::Blacklist);
+    }
+    if !deny_ok && !deny_tip.is_empty() {
+        deny.on_disabled_hover_text(deny_tip);
+    }
+    if ui
+        .add(ghost_button("Оставить блокировку"))
+        .on_hover_text("Закрыть запрос; доступ остаётся запрещён")
+        .clicked()
+    {
+        action = Some(NotifAction::KeepBlocked);
+    }
+    let allow = ui.add_enabled(allow_ok, success_button("Разрешить"));
+    if allow.clicked() {
+        action = Some(NotifAction::Allow);
+    }
+    if !allow_ok && !allow_tip.is_empty() {
+        allow.on_disabled_hover_text(allow_tip);
+    }
+    action
 }
 
 fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
@@ -496,9 +735,12 @@ fn bar_row(ui: &mut Ui, label: &str, value: i64, max: i64, color: Color32, suffi
         } else {
             format!("{}  {suffix}", fmt_num(value))
         };
+        // Shrink the bar to the space left in the column (two-column layout on
+        // the 960 px minimum window width leaves ~300 px per card).
+        let bar_w = (ui.available_width() - 2.0).clamp(80.0, 260.0);
         ui.add(
             egui::ProgressBar::new(frac)
-                .desired_width(260.0)
+                .desired_width(bar_w)
                 .fill(color)
                 .corner_radius(CornerRadius::same(4))
                 .text(RichText::new(text).size(12.0)),
@@ -990,15 +1232,7 @@ fn draw_notification_card(
 
         // ---- header: FileGuard logo + name + close
         ui.horizontal(|ui| {
-            let (logo, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::hover());
-            ui.painter().rect_filled(logo, CornerRadius::same(8), ACCENT);
-            ui.painter().text(
-                logo.center(),
-                egui::Align2::CENTER_CENTER,
-                "FG",
-                FontId::proportional(12.0),
-                Color32::WHITE,
-            );
+            draw_logo(ui, 34.0);
             ui.add_space(1.0);
             ui.label(RichText::new("FileGuard").size(15.5).strong().color(TEXT));
             ui.label(RichText::new("ЗАЩИТА ФАЙЛОВ").size(9.5).strong().color(Color32::from_rgb(140, 174, 236)));
@@ -1342,12 +1576,15 @@ struct FileGuardApp {
     notif_last_h: Option<f32>,
     exe_icons: HashMap<String, Option<egui::TextureHandle>>,
     notif_view: Arc<Mutex<NotifView>>,
-    /// Notification-area icon (system tray): restore / journal / exit and
-    /// tooltip with protection status and the latest journal entries.
+    /// Notification-area icon (system tray): restore the main window, open
+    /// settings and show protection status plus the latest journal entries.
     tray: Option<tray::Tray>,
-    /// Set when the user chose "Выход" in the tray menu so the close request
-    /// is not intercepted as "hide to tray".
-    tray_exit: bool,
+    /// Native handle of the main window, used for DWM rounded corners.
+    hwnd: isize,
+    /// Last maximized state applied to DWM (round corners vs. square).
+    dwm_maximized: Option<bool>,
+    /// When this GUI instance was started (shown as uptime in the tray menu).
+    started: Instant,
     next_op: u64,
     op_success: HashMap<u64, String>,
     action_msg: Option<(bool, String, Instant)>,
@@ -1394,6 +1631,7 @@ impl FileGuardApp {
                 .unwrap_or(0)
         };
         let tray = tray::Tray::start(cc.egui_ctx.clone(), main_hwnd);
+        apply_dwm_corners(main_hwnd, false);
         Self {
             tx,
             rx,
@@ -1412,7 +1650,9 @@ impl FileGuardApp {
             exe_icons: HashMap::new(),
             notif_view: Arc::new(Mutex::new(NotifView::new())),
             tray,
-            tray_exit: false,
+            hwnd: main_hwnd,
+            dwm_maximized: Some(false),
+            started: Instant::now(),
             next_op: 1,
             op_success: HashMap::new(),
             action_msg: None,
@@ -1442,17 +1682,10 @@ impl FileGuardApp {
 
     // ---- IPC helpers -------------------------------------------------------
 
-    /// Polls tray requests and publishes status/journal content to the tray
-    /// tooltip and context menu.
+    /// Polls tray requests and publishes the current status, counters and
+    /// journal lines to the notification-area icon (the tray deduplicates
+    /// identical states, so it is safe to call every frame).
     fn handle_tray(&mut self, ctx: &egui::Context) {
-        let exit = self.tray.as_ref().map(|t| t.exit_requested()).unwrap_or(false);
-        if exit {
-            self.tray_exit = true;
-            // Removes the notification-area icon before the process exits.
-            self.tray = None;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
-        }
         let action = self
             .tray
             .as_ref()
@@ -1465,8 +1698,8 @@ impl FileGuardApp {
                 }
                 ctx.request_repaint();
             }
-            tray::ACTION_MONITORING => {
-                self.page = Page::Monitoring;
+            tray::ACTION_SETTINGS => {
+                self.page = Page::Settings;
                 if let Some(t) = &self.tray {
                     t.show_main_window();
                 }
@@ -1474,9 +1707,177 @@ impl FileGuardApp {
             }
             _ => {}
         }
-        let (status, tooltip, events) = tray_content(&self.snap);
         if let Some(t) = &self.tray {
-            t.set_content(status, tooltip, events);
+            let info = tray_content(&self.snap, tray::format_uptime(self.started.elapsed()));
+            t.set_info(info);
+        }
+    }
+
+    /// Invisible resize handles along the window edges and corners. They are
+    /// registered before any panel/widget, so an interactive element at the
+    /// very edge (e.g. a caption button in the top-right corner) wins the
+    /// click; everywhere else dragging an edge resizes the frameless window.
+    fn resize_zones(&mut self, ui: &mut Ui) {
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        if maximized {
+            return;
+        }
+        let screen = ui.max_rect();
+        let (l, r, t, b) = (screen.left(), screen.right(), screen.top(), screen.bottom());
+        let ev = RESIZE_BORDER;
+        let c = RESIZE_CORNER;
+        let zones: [(Rect, ResizeDirection, CursorIcon, &str); 8] = [
+            (
+                Rect::from_min_max(egui::pos2(l + c, t), egui::pos2(r - c, t + ev)),
+                ResizeDirection::North,
+                CursorIcon::ResizeNorth,
+                "n",
+            ),
+            (
+                Rect::from_min_max(egui::pos2(l + c, b - ev), egui::pos2(r - c, b)),
+                ResizeDirection::South,
+                CursorIcon::ResizeSouth,
+                "s",
+            ),
+            (
+                Rect::from_min_max(egui::pos2(l, t + c), egui::pos2(l + ev, b - c)),
+                ResizeDirection::West,
+                CursorIcon::ResizeWest,
+                "w",
+            ),
+            (
+                Rect::from_min_max(egui::pos2(r - ev, t + c), egui::pos2(r, b - c)),
+                ResizeDirection::East,
+                CursorIcon::ResizeEast,
+                "e",
+            ),
+            (
+                Rect::from_min_max(egui::pos2(l, t), egui::pos2(l + c, t + c)),
+                ResizeDirection::NorthWest,
+                CursorIcon::ResizeNorthWest,
+                "nw",
+            ),
+            (
+                Rect::from_min_max(egui::pos2(r - c, t), egui::pos2(r, t + c)),
+                ResizeDirection::NorthEast,
+                CursorIcon::ResizeNorthEast,
+                "ne",
+            ),
+            (
+                Rect::from_min_max(egui::pos2(l, b - c), egui::pos2(l + c, b)),
+                ResizeDirection::SouthWest,
+                CursorIcon::ResizeSouthWest,
+                "sw",
+            ),
+            (
+                Rect::from_min_max(egui::pos2(r - c, b - c), egui::pos2(r, b)),
+                ResizeDirection::SouthEast,
+                CursorIcon::ResizeSouthEast,
+                "se",
+            ),
+        ];
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        for (rect, dir, cursor, name) in zones {
+            if !rect.is_positive() {
+                continue;
+            }
+            let resp = ui.interact(rect, egui::Id::unique(("fg_resize_zone", name)), Sense::drag());
+            if resp.hovered() || resp.is_pointer_button_down_on() {
+                ui.ctx().set_cursor_icon(cursor);
+            }
+            if primary_pressed && resp.is_pointer_button_down_on() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
+    /// Custom client-side title bar: emblem + app name on the left, the
+    /// draggable area in the middle and minimize / maximize / close buttons on
+    /// the right. Double-clicking the bar toggles maximization.
+    fn title_bar(&mut self, root: &mut Ui) {
+        let maximized = root.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let mut min_clicked = false;
+        let mut max_clicked = false;
+        let mut close_clicked = false;
+        let mut drag_started = false;
+        let mut toggle_maximize = false;
+
+        egui::Panel::top("fg_titlebar")
+            .exact_size(TITLEBAR_H)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::NONE.fill(TITLEBAR_BG))
+            .show(root, |ui| {
+                let full = ui.max_rect();
+                let painter = ui.painter().clone();
+                painter.rect_filled(full, CornerRadius::ZERO, TITLEBAR_BG);
+                painter.hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, TITLEBAR_LINE));
+
+                // Left: emblem (20 px) + "FileGuard" + muted subtitle.
+                let logo = Rect::from_min_size(
+                    egui::pos2(full.left() + 12.0, full.center().y - 10.0),
+                    egui::vec2(20.0, 20.0),
+                );
+                draw_logo_at(&painter, logo);
+                let name_galley = painter.layout_no_wrap(
+                    "FileGuard".to_owned(),
+                    FontId::proportional(13.5),
+                    Color32::from_rgb(235, 240, 248),
+                );
+                let name_pos = egui::pos2(logo.right() + 8.0, full.center().y);
+                let name_w = name_galley.size().x;
+                painter.galley(
+                    egui::pos2(name_pos.x, name_pos.y - name_galley.size().y / 2.0),
+                    name_galley,
+                    Color32::from_rgb(235, 240, 248),
+                );
+                painter.text(
+                    egui::pos2(name_pos.x + name_w + 9.0, full.center().y),
+                    Align2::LEFT_CENTER,
+                    "защита файлов",
+                    FontId::proportional(11.0),
+                    MUTED,
+                );
+
+                // Right: caption buttons flush with the window corner.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    close_clicked = caption_button(ui, CaptionKind::Close, false);
+                    max_clicked = caption_button(ui, CaptionKind::Maximize, maximized);
+                    min_clicked = caption_button(ui, CaptionKind::Minimize, false);
+                });
+
+                // Draggable middle: everything left of the caption buttons,
+                // inset by the resize strips so edge/corner resizing works.
+                let drag_rect = Rect::from_min_max(
+                    egui::pos2(full.left() + RESIZE_BORDER, full.top() + RESIZE_BORDER),
+                    egui::pos2(full.right() - CAPTION_BTN_W * 3.0, full.bottom()),
+                );
+                if drag_rect.is_positive() {
+                    let resp = ui.interact(drag_rect, egui::Id::unique("fg_titlebar_drag"), Sense::click_and_drag());
+                    if resp.double_clicked() {
+                        toggle_maximize = true;
+                    }
+                    if resp.drag_started_by(PointerButton::Primary) {
+                        drag_started = true;
+                    }
+                }
+            });
+
+        let ctx = root.ctx().clone();
+        if close_clicked {
+            // Goes through the normal close-request path below, which hides
+            // the window to the notification area while the tray is present.
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if min_clicked {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        if max_clicked || toggle_maximize {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+        if drag_started {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
     }
 
@@ -1885,46 +2286,70 @@ impl FileGuardApp {
 
     fn top_bar(&mut self, root: &mut Ui) {
         let snap = self.snap.clone();
-        egui::Panel::top("fg_top")
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(18, 10)))
+        let panel = egui::Panel::top("fg_top")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(Margin { left: 18, right: 18, top: 10, bottom: 10 }),
+            )
             .show(root, |ui| {
+                // ---- row 1: brand (large emblem + name) ... actions
                 ui.horizontal(|ui| {
-                    let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), Sense::hover());
-                    ui.painter().rect_filled(logo_rect, CornerRadius::same(9), ACCENT);
-                    ui.painter().text(
-                        logo_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "FG",
-                        FontId::proportional(16.0),
-                        Color32::WHITE,
-                    );
-                    ui.add_space(2.0);
+                    draw_logo(ui, 54.0);
+                    ui.add_space(6.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("FileGuard").size(18.0).strong().color(TEXT));
-                        ui.label(RichText::new("Защита файлов и контроль доступа").size(11.0).color(MUTED));
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add_space(5.0);
+                        ui.label(RichText::new("FileGuard").size(20.0).strong().color(TEXT));
+                        ui.label(RichText::new("Защита файлов и контроль доступа").size(11.5).color(MUTED));
                     });
-                    ui.add_space(18.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(accent_button("+ Добавить защиту")).clicked() {
+                            self.add_chooser = true;
+                        }
+                        if let Some(t) = &snap.updated {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(format!("Обновлено {t}")).size(11.5).color(MUTED));
+                        }
+                    });
+                });
+                ui.add_space(8.0);
 
+                // ---- row 2: status indicators. They wrap on narrow windows
+                // instead of colliding with the brand or the action button.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                     let connected = snap.connected;
-                    status_dot(ui, if connected { GREEN } else { RED });
-                    ui.label(
-                        RichText::new(if connected { "Служба на связи" } else { "Нет связи со службой" })
-                            .size(12.5)
-                            .color(if connected { GREEN } else { RED }),
-                    );
-                    ui.add_space(8.0);
-
-                    if snap.connected {
+                    if connected {
+                        badge_dot(
+                            ui,
+                            "Служба на связи",
+                            Color32::from_rgb(167, 243, 208),
+                            Color32::from_rgb(16, 60, 50),
+                            GREEN,
+                        );
+                    } else {
+                        badge_dot(
+                            ui,
+                            "Нет связи со службой",
+                            Color32::from_rgb(254, 202, 202),
+                            Color32::from_rgb(74, 28, 34),
+                            RED,
+                        );
+                    }
+                    if connected {
                         if snap.overview.protection_enabled {
                             badge(ui, "ЗАЩИТА ВКЛЮЧЕНА", GREEN, GREEN_DARK);
                         } else {
                             badge(ui, "ЗАЩИТА ОТКЛЮЧЕНА", RED, RED_DARK);
                         }
-                    }
-                    if snap.connected && snap.overview.driver.connected {
-                        badge(ui, "ДРАЙВЕР АКТИВЕН", Color32::from_rgb(190, 225, 255), ACCENT_DARK);
-                    } else if snap.connected {
-                        badge(ui, "ДРАЙВЕР НЕ ПОДКЛЮЧЁН", RED, RED_DARK);
+                        if snap.overview.driver.connected {
+                            badge(ui, "ДРАЙВЕР АКТИВЕН", Color32::from_rgb(190, 225, 255), ACCENT_DARK);
+                        } else {
+                            badge(ui, "ДРАЙВЕР НЕ ПОДКЛЮЧЁН", RED, RED_DARK);
+                        }
                     }
                     if !self.elevated {
                         badge(ui, "ОГРАНИЧЕННЫЙ РЕЖИМ", AMBER, AMBER_DARK);
@@ -1933,17 +2358,13 @@ impl FileGuardApp {
                     if pending_n > 0 {
                         badge(ui, &format!("ЗАПРОСОВ: {pending_n}"), AMBER, AMBER_DARK);
                     }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(accent_button("+ Добавить защиту")).clicked() {
-                            self.add_chooser = true;
-                        }
-                        if let Some(t) = &snap.updated {
-                            ui.label(RichText::new(format!("Обновлено {t}")).size(11.5).color(MUTED));
-                        }
-                    });
                 });
             });
+        root.painter().hline(
+            panel.response.rect.x_range(),
+            panel.response.rect.bottom() - 0.5,
+            Stroke::new(1.0, TITLEBAR_LINE),
+        );
     }
 
     fn side_bar(&mut self, root: &mut Ui) {
@@ -1956,42 +2377,73 @@ impl FileGuardApp {
                 ui.add_space(2.0);
                 // Reserve a fixed strip for the footer so the navigation list
                 // never overlaps it on short windows; the list scrolls if needed.
-                let nav_h = (ui.available_height() - 74.0).max(120.0);
+                let nav_h = (ui.available_height() - 82.0).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("fg_nav_scroll")
                     .max_height(nav_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for page in Page::ALL {
                     let selected = self.page == page;
-                    let fill = if selected { ACCENT_DARK } else { Color32::TRANSPARENT };
-                    let stroke = if selected { Stroke::new(1.0, ACCENT) } else { Stroke::NONE };
-                    let resp = Frame::NONE
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(page.title())
-                                        .size(14.0)
-                                        .strong()
-                                        .color(if selected { Color32::WHITE } else { TEXT }),
-                                );
-                                ui.label(RichText::new(page.hint()).size(10.5).color(if selected {
-                                    Color32::from_rgb(190, 212, 250)
-                                } else {
-                                    MUTED
-                                }));
-                            });
-                        })
-                        .response
-                        .interact(Sense::click());
-                    if resp.hovered() && !selected {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let id = egui::Id::unique(("fg_nav_item", page.title()));
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let hover_t = ui.ctx().animate_bool_with_time(
+                        id.with("hover"),
+                        resp.hovered() && !selected,
+                        0.14,
+                    );
+                    let sel_t = ui.ctx().animate_bool_with_time(id.with("selected"), selected, 0.18);
+                    let pressed = resp.is_pointer_button_down_on();
+                    let painter = ui.painter();
+                    if hover_t > 0.001 {
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::same(8),
+                            fade_color(Color32::from_rgb(34, 47, 69), hover_t),
+                        );
                     }
+                    if sel_t > 0.001 {
+                        if pressed {
+                            painter.rect_filled(
+                                rect,
+                                CornerRadius::same(8),
+                                fade_color(Color32::from_rgb(24, 46, 84), sel_t),
+                            );
+                        }
+                        painter.rect_filled(rect, CornerRadius::same(8), fade_color(ACCENT_DARK, sel_t));
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0, fade_color(ACCENT, sel_t)),
+                            StrokeKind::Inside,
+                        );
+                        // Active-page indicator bar on the left edge.
+                        let bar = Rect::from_min_max(
+                            egui::pos2(rect.left() + 1.0, rect.top() + 10.0),
+                            egui::pos2(rect.left() + 4.0, rect.bottom() - 10.0),
+                        );
+                        painter.rect_filled(bar, CornerRadius::same(2), fade_color(ACCENT, sel_t));
+                    }
+                    let title_col = mix_color(TEXT, Color32::WHITE, sel_t);
+                    let hint_col = mix_color(MUTED, Color32::from_rgb(190, 212, 250), sel_t);
+                    let tx = rect.left() + 14.0;
+                    painter.text(
+                        egui::pos2(tx, rect.top() + 5.0),
+                        Align2::LEFT_TOP,
+                        page.title(),
+                        FontId::proportional(14.0),
+                        title_col,
+                    );
+                    painter.text(
+                        egui::pos2(tx, rect.top() + 23.0),
+                        Align2::LEFT_TOP,
+                        page.hint(),
+                        FontId::proportional(10.5),
+                        hint_col,
+                    );
                     if resp.clicked() {
                         self.page = page;
                     }
@@ -2028,7 +2480,9 @@ impl FileGuardApp {
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.set_width(w - 26.0);
+                                // Clamped: while the window is minimized egui
+                                // lays out at zero width (a negative width panics).
+                                ui.set_width((w - 26.0).max(0.0));
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new("Запущено без прав администратора: доступны просмотр и ответы на запросы «Спрашивать пользователя». Изменение правил, настроек и разрешение блокировок выполняются от имени администратора.")
@@ -2084,7 +2538,7 @@ impl FileGuardApp {
                     }
                 }
                 ScrollArea::vertical()
-                    .id_salt("fg_page_scroll")
+                    .id_salt(("fg_page_scroll", self.page.title()))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -2793,16 +3247,18 @@ impl FileGuardApp {
                     ui.add_sized([84.0, 18.0], egui::Label::new(RichText::new(&d.day).size(12.5).color(TEXT)));
                     let fa = (d.allowed as f32 / max_side as f32).clamp(0.0, 1.0);
                     let fb = (d.blocked as f32 / max_side as f32).clamp(0.0, 1.0);
+                    // Two bars + the "всего" caption share the remaining row.
+                    let bar_w = ((ui.available_width() - 108.0) / 2.0).clamp(70.0, 250.0);
                     ui.add(
                         egui::ProgressBar::new(fa)
-                            .desired_width(250.0)
+                            .desired_width(bar_w)
                             .fill(GREEN)
                             .corner_radius(CornerRadius::same(4))
                             .text(RichText::new(format!("{}", fmt_num(d.allowed))).size(12.0)),
                     );
                     ui.add(
                         egui::ProgressBar::new(fb)
-                            .desired_width(250.0)
+                            .desired_width(bar_w)
                             .fill(RED)
                             .corner_radius(CornerRadius::same(4))
                             .text(RichText::new(format!("{}", fmt_num(d.blocked))).size(12.0)),
@@ -3067,6 +3523,7 @@ impl FileGuardApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 3.0;
+                let stack_buttons = ui.available_width() < 760.0;
                 ui.horizontal(|ui| {
                     let app_name = if ev.process.trim().is_empty() {
                         "Системный запрос".to_string()
@@ -3081,31 +3538,21 @@ impl FileGuardApp {
                         Color32::from_rgb(165, 230, 255),
                     );
                     ui.label(RichText::new(format!("PID {}", ev.pid)).size(11.0).color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let deny = ui.add_enabled(deny_ok, danger_button("В чёрный список"));
-                        if deny.clicked() {
-                            action = Some(NotifAction::Blacklist);
-                        }
-                        if !deny_ok && !deny_tip.is_empty() {
-                            deny.on_disabled_hover_text(deny_tip);
-                        }
-                        if ui
-                            .add(ghost_button("Оставить блокировку"))
-                            .on_hover_text("Закрыть запрос; доступ остаётся запрещён")
-                            .clicked()
-                        {
-                            action = Some(NotifAction::KeepBlocked);
-                        }
-                        let allow = ui.add_enabled(allow_ok, success_button("Разрешить"));
-                        if allow.clicked() {
-                            action = Some(NotifAction::Allow);
-                        }
-                        if !allow_ok && !allow_tip.is_empty() {
-                            allow.on_disabled_hover_text(allow_tip);
-                        }
-                    });
+                    if !stack_buttons {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            action = pending_buttons(ui, allow_ok, deny_ok, allow_tip, deny_tip);
+                        });
+                    }
                 });
+                if stack_buttons {
+                    // Narrow window: the decision buttons get their own row
+                    // instead of overlapping the application name and badge.
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            action = pending_buttons(ui, allow_ok, deny_ok, allow_tip, deny_tip);
+                        });
+                    });
+                }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     draw_exe_icon(ui, &mut self.exe_icons, &ev.process, 38.0);
@@ -3952,11 +4399,18 @@ fn setup_fonts(ctx: &egui::Context) {
 
 fn setup_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
+        style.animation_time = 0.12;
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(11.0, 6.0);
         style.spacing.window_margin = Margin::same(0);
-        style.spacing.scroll.bar_width = 10.0;
+        style.spacing.scroll.bar_width = 8.0;
+        style.spacing.scroll.bar_inner_margin = 3.0;
+        style.spacing.scroll.bar_outer_margin = 2.0;
+        style.spacing.scroll.handle_min_length = 28.0;
         style.spacing.scroll.floating = false;
+        // Solid bars take their handle colour from the widget backgrounds
+        // (instead of the near-white foreground used by floating bars).
+        style.spacing.scroll.foreground_color = false;
         style.visuals = egui::Visuals::dark();
         let v = &mut style.visuals;
         v.panel_fill = BG;
@@ -3979,19 +4433,23 @@ fn setup_style(ctx: &egui::Context) {
         v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(55, 72, 100));
         v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
         v.widgets.inactive.corner_radius = CornerRadius::same(7);
+        v.widgets.inactive.expansion = 0.0;
         v.widgets.hovered.bg_fill = Color32::from_rgb(46, 62, 89);
         v.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 62, 89);
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(96, 130, 180));
         v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
         v.widgets.hovered.corner_radius = CornerRadius::same(7);
+        v.widgets.hovered.expansion = 0.0;
         v.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
         v.widgets.active.weak_bg_fill = Color32::from_rgb(59, 130, 246);
         v.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(147, 197, 253));
         v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
         v.widgets.active.corner_radius = CornerRadius::same(7);
+        v.widgets.active.expansion = 0.0;
         v.widgets.open.bg_fill = Color32::from_rgb(46, 62, 89);
         v.widgets.open.weak_bg_fill = Color32::from_rgb(46, 62, 89);
         v.widgets.open.corner_radius = CornerRadius::same(7);
+        v.widgets.open.expansion = 0.0;
 
         style.text_styles.insert(TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional));
         style.text_styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
@@ -4011,17 +4469,25 @@ impl eframe::App for FileGuardApp {
             self.apply_snapshot(s);
         }
 
-        // Tray requests (restore, journal, exit) and the live tooltip/menu
-        // content built from the latest snapshot.
+        // Tray requests (restore the main window / open Settings) and the
+        // live status, counters and journal lines published to the tray icon.
         let ctx = ui.ctx().clone();
         self.handle_tray(&ctx);
 
-        // With the tray icon present, closing the main window hides it to the
-        // notification area instead of quitting; "Выход" lives in the tray menu.
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.tray.is_some()
-            && !self.tray_exit
-        {
+        // Keep Windows 11 DWM corners in sync with the maximized state:
+        // rounded while restored, square while maximized (so the window fills
+        // the work area edge to edge).
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if self.dwm_maximized != Some(maximized) {
+            self.dwm_maximized = Some(maximized);
+            apply_dwm_corners(self.hwnd, maximized);
+        }
+
+        // The main window only hides to the notification area (tray) when
+        // closed: there is no "exit" command in the GUI; the program keeps
+        // running in the background. (If the tray could not be created at all,
+        // closing the window is the only way to quit.)
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if let Some(t) = &self.tray {
                 t.hide_main_window();
@@ -4040,6 +4506,10 @@ impl eframe::App for FileGuardApp {
             self.send(Command::SetStatsFilter(sf));
         }
 
+        // Invisible edge/corner resize handles first, so every widget added
+        // afterwards (caption buttons, scrollbars, content) takes priority.
+        self.resize_zones(ui);
+        self.title_bar(ui);
         self.top_bar(ui);
         self.side_bar(ui);
         self.central(ui);
@@ -4060,11 +4530,11 @@ impl eframe::App for FileGuardApp {
     }
 }
 
-/// Application icon for the title bar / taskbar (64x64 RGBA generated from
-/// the emblem PNG by tools\make_icon.py).
+/// Application icon for the taskbar / Alt+Tab / window class (64x64 RGBA
+/// generated from the emblem PNG by tools\make_icon.py).
 fn app_icon() -> std::sync::Arc<egui::IconData> {
     std::sync::Arc::new(egui::IconData {
-        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        rgba: ICON_64.to_vec(),
         width: 64,
         height: 64,
     })
@@ -4077,7 +4547,10 @@ fn main() -> eframe::Result {
             .with_app_id("FileGuard")
             .with_icon(app_icon())
             .with_inner_size([1180.0, 600.0])
-            .with_min_inner_size([960.0, 540.0]),
+            .with_min_inner_size([960.0, 540.0])
+            // Own client-side title bar and window buttons (see `title_bar`).
+            .with_decorations(false)
+            .with_resizable(true),
         ..Default::default()
     };
     eframe::run_native(
@@ -4103,28 +4576,34 @@ mod tray_tests {
     #[test]
     fn tray_status_reports_protection_and_pending_requests() {
         let mut s = Snapshot::default();
-        let (status, _, events) = tray_content(&s);
-        assert_eq!(status, "FileGuard — служба недоступна");
-        assert!(events.is_empty());
+        let info = tray_content(&s, "0 мин".to_string());
+        assert_eq!(info.status, "Служба недоступна");
+        assert!(info.recent.is_empty());
+        assert_eq!(info.uptime, "0 мин");
+        assert_eq!(info.blocked, 0);
+        assert_eq!(info.allowed, 0);
 
         s.connected = true;
         s.overview.protection_enabled = false;
+        s.overview.events_blocked = 12;
+        s.overview.events_allowed = 34;
         s.overview.pending = vec![EventRecord::default()];
-        let (status, tip, _) = tray_content(&s);
-        assert_eq!(status, "FileGuard — защита отключена · запросов: 1");
-        assert!(tip.starts_with("FileGuard — защита отключена"));
+        let info = tray_content(&s, "5 мин".to_string());
+        assert_eq!(info.status, "Защита отключена · запросов: 1");
+        assert_eq!(info.blocked, 12);
+        assert_eq!(info.allowed, 34);
         s.overview.pending.clear();
-        let (status, _, _) = tray_content(&s);
-        assert_eq!(status, "FileGuard — защита отключена");
+        let info = tray_content(&s, "5 мин".to_string());
+        assert_eq!(info.status, "Защита отключена");
 
         s.overview.protection_enabled = true;
         s.overview.pending = vec![EventRecord::default(), EventRecord::default()];
-        let (status, _, _) = tray_content(&s);
-        assert_eq!(status, "FileGuard — файлы защищены · запросов: 2");
+        let info = tray_content(&s, "5 мин".to_string());
+        assert_eq!(info.status, "Файлы защищены · запросов: 2");
 
         s.overview.pending.clear();
-        let (status, _, _) = tray_content(&s);
-        assert_eq!(status, "FileGuard — файлы защищены");
+        let info = tray_content(&s, "5 мин".to_string());
+        assert_eq!(info.status, "Файлы защищены");
     }
 
     #[test]
@@ -4140,18 +4619,14 @@ mod tray_tests {
         answered.acknowledged = 1;
         s.overview.recent = vec![deny, allow, ask, answered];
 
-        let (_, tooltip, events) = tray_content(&s);
+        let info = tray_content(&s, "1 мин".to_string());
+        let events = &info.recent;
         assert_eq!(events.len(), 4);
         assert!(events[0].contains("Доступ запрещён: node.exe → Cookies"));
         assert!(events[1].contains("Доступ разрешён: python.exe → Secret.txt"));
         assert!(events[2].contains("Запрос доступа: powershell.exe → dump.log"));
         assert!(events[3].contains("Доступ запрещён: powershell.exe → dump.log"));
-        assert!(tooltip.starts_with("FileGuard — файлы защищены\n"));
-        assert!(tooltip.contains("Доступ запрещён: node.exe → Cookies"));
-        assert!(tooltip.encode_utf16().count() <= 127);
-        // Status plus as many journal lines (possibly the last one truncated)
-        // as fit into the 127-unit shell tooltip limit.
-        assert!(tooltip.lines().count() >= 2 && tooltip.lines().count() <= 5);
+        assert_eq!(info.status, "Файлы защищены");
     }
 
     #[test]
@@ -4162,7 +4637,8 @@ mod tray_tests {
         s.overview.recent = (0..12)
             .map(|i| ev("cmd.exe", &format!("C:\\FGTest\\file{i}.txt"), FG_DECISION_DENY))
             .collect();
-        let (_, _, events) = tray_content(&s);
+        let info = tray_content(&s, "1 мин".to_string());
+        let events = &info.recent;
         assert_eq!(events.len(), 8);
         assert!(events[7].contains("file7.txt"));
         assert!(!events.iter().any(|e| e.contains("file8.txt")));
