@@ -57,7 +57,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
     SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_CONTEXTMENU,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WM_NCHITTEST, WM_NULL, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -1724,6 +1724,10 @@ unsafe extern "system" fn tray_wndproc(
     match msg {
         WM_TRAY_ICON => {
             let (event, id) = decode_callback(lparam);
+            debug_log(&format!(
+                "callback event=0x{event:X} id={id} wparam=0x{:X} lparam=0x{:X}",
+                wparam as usize, lparam as usize
+            ));
             if id != TRAY_UID && id != 0 {
                 return 0;
             }
@@ -1734,7 +1738,10 @@ unsafe extern "system" fn tray_wndproc(
                     hide_popup(shared, "activate");
                     request_action(shared, ACTION_OPEN);
                 }
-                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                // Version-4 icons deliver the right click as WM_CONTEXTMENU
+                // (0x7B); WM_RBUTTONUP arrives just before it and must not
+                // open the menu a second time inside TrackPopupMenu's loop.
+                WM_CONTEXTMENU => {
                     hide_popup(shared, "menu");
                     show_menu(hwnd, shared);
                 }

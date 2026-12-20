@@ -33,9 +33,9 @@ cargo test -p fileguard-protocol -p fileguard-core
 & 'C:\Program Files\Python315\python.exe' tools\make_icon.py
 ```
 
-`crates\fileguard-gui\build.rs` находит `rc.exe` (переменная `RC` либо самый новый x64-инструментарий в `%ProgramFiles(x86)%\Windows Kits\10\bin\<версия>\x64\rc.exe`), компилирует `assets\fileguard.rc` (`1 ICON "assets\\fileguard.ico"`) в `%OUT_DIR%\fileguard_icon.res` и передаёт его MSVC-линкеру через `cargo:rustc-link-arg-bins=...` вместе с `/MANIFEST:EMBED` и `/MANIFESTUAC:level='asInvoker' uiAccess='false'`. Если `rc.exe` не найден, сборка выдаёт предупреждение, а значок exe не встраивается (сам GUI при этом собирается). Встроенный ресурс id 1 загружает трей (`LoadImageW`), его же показывают проводник, панель задач и ярлыки; заголовок окна получает значок из `icon_64.rgba` через `ViewportBuilder::with_icon`.
+`crates\fileguard-gui\build.rs` находит `rc.exe` (переменная `RC` либо самый новый x64-инструментарий в `%ProgramFiles(x86)%\Windows Kits\10\bin\<версия>\x64\rc.exe`), компилирует `assets\fileguard.rc` (`1 ICON "assets\\fileguard.ico"`) в `%OUT_DIR%\fileguard_icon.res` и передаёт его MSVC-линкеру через `cargo:rustc-link-arg-bins=...` вместе с `/MANIFEST:EMBED` и `/MANIFESTUAC:level='asInvoker' uiAccess='false'`. Если `rc.exe` не найден, сборка выдаёт предупреждение, а значок exe не встраивается (сам GUI при этом собирается). Встроенный ресурс id 1 загружает трей (`LoadImageW`), его же показывают проводник, панель задач, Alt+Tab и ярлыки; в самом окне эмблема из `icon_64.rgba` рисуется в собственной панели заголовка, шапке и карточках уведомлений, а `ViewportBuilder::with_icon` получает тот же значок из `icon_64.rgba`.
 
-Диагностика трея: запуск GUI с переменной окружения `FILEGUARD_TRAY_DEBUG=1` пишет `%TEMP%\fileguard-gui-tray.log` (добавление значка, применённая подсказка, команда меню, скрытие/восстановление окна, остановка потока трея).
+Диагностика трея: запуск GUI с переменной окружения `FILEGUARD_TRAY_DEBUG=1` пишет `%TEMP%\fileguard-gui-tray.log` (добавление значка, применение версии v4, события callback `NIN_POPUPOPEN`/`NIN_POPUPCLOSE`/клики, показ/скрытие попапа с координатами и причиной, команда меню, скрытие/восстановление окна, остановка потока трея).
 
 ## Установка для разработки
 
