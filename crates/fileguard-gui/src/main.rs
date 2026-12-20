@@ -908,7 +908,15 @@ struct NotifItem {
     entries: Vec<NotifEntry>,
     /// How many events were merged into this notification.
     count: u32,
-    created: Instant,
+    /// Total time this card has actually been visible in the notification
+    /// window (the auto-close lifetime of plain denials counts only this).
+    visible_for: Duration,
+    /// Set while the card is in the visible stack and its lifetime is
+    /// running; queued cards that do not fit into the work area stay paused.
+    visible_since: Option<Instant>,
+    /// Whole seconds left before a plain-denial card closes automatically
+    /// (rendered in the card footer).
+    remaining_secs: u32,
     /// When the user resolved the card: it slides out and is then removed.
     leaving: Option<Instant>,
 }
@@ -1179,9 +1187,84 @@ fn notif_rows(item: &NotifItem) -> usize {
 /// Fixed height of one notification card in logical points. It depends only
 /// on the number of object rows (1..=3), so merging new objects into a card
 /// changes its height once and never flickers. Two 3-row cards plus the gap
-/// (388 + 10 + 388 = 786 pt) still fit a 816 pt work area.
+/// (388 + 10 + 388 = 786 pt) still fit a 816 pt work area; a third card is
+/// only shown when the work area is tall enough (see `notif_fit_count`).
 fn notif_card_height(item: &NotifItem) -> f32 {
     304.0 + notif_rows(item) as f32 * NOTIF_ROW_H
+}
+
+/// Remaining auto-close time of a plain-denial card, rounded up to whole
+/// seconds, after it has been visible for `visible_elapsed`.
+fn notif_remaining_secs(visible_elapsed: Duration) -> u32 {
+    let total = Duration::from_secs(NOTIF_AUTO_CLOSE_SECS);
+    total.saturating_sub(visible_elapsed).as_secs_f32().ceil() as u32
+}
+
+/// Chooses how many cards from the front of the queue (bottom-to-top) fit
+/// into the free height of the work area, in logical points.
+///
+/// At most `NOTIF_MAX_VISIBLE` cards are shown at once. A card is included
+/// only when it fits completely together with the gap to the previous card,
+/// so the window never extends past the work area and a card that does not
+/// fit is simply kept in the queue instead of being drawn off-screen. The
+/// first card is always shown, even on a work area smaller than one card.
+fn notif_fit_count(heights: &[f32], free_h: f32) -> usize {
+    let mut count = 0usize;
+    let mut total = 0.0f32;
+    for &h in heights {
+        if count >= NOTIF_MAX_VISIBLE {
+            break;
+        }
+        let add = if count == 0 { h } else { NOTIF_GAP + h };
+        if count > 0 && total + add > free_h {
+            break;
+        }
+        total += add;
+        count += 1;
+    }
+    count
+}
+
+/// Total height of the first `count` stacked cards, including the gaps.
+fn notif_stack_height(heights: &[f32], count: usize) -> f32 {
+    let count = count.min(heights.len());
+    heights[..count].iter().sum::<f32>() + NOTIF_GAP * count.saturating_sub(1) as f32
+}
+
+/// Advances the on-screen lifetime of the notification queue.
+///
+/// Plain-denial cards count towards their automatic close only while they are
+/// actually visible in the notification window (`index < visible_count` and
+/// not sliding out). Cards waiting in the queue keep their remaining lifetime
+/// untouched, so they are never closed unseen; a card that is pushed out of
+/// the visible stack (for example when the bottom card grows) pauses its
+/// timer and resumes when it is shown again.
+fn advance_notif_visibility(notifs: &mut [NotifItem], visible_count: usize, now: Instant) {
+    let lifetime = Duration::from_secs(NOTIF_AUTO_CLOSE_SECS);
+    for (i, n) in notifs.iter_mut().enumerate() {
+        if n.kind != NotifKind::Denied || n.leaving.is_some() {
+            if let Some(since) = n.visible_since.take() {
+                n.visible_for += now.saturating_duration_since(since);
+            }
+            continue;
+        }
+        if i < visible_count {
+            let since = *n.visible_since.get_or_insert(now);
+            let elapsed = n.visible_for + now.saturating_duration_since(since);
+            if elapsed >= lifetime {
+                n.visible_since = None;
+                n.remaining_secs = 0;
+                n.leaving = Some(now);
+            } else {
+                n.remaining_secs = notif_remaining_secs(elapsed);
+            }
+        } else {
+            if let Some(since) = n.visible_since.take() {
+                n.visible_for += now.saturating_duration_since(since);
+            }
+            n.remaining_secs = notif_remaining_secs(n.visible_for);
+        }
+    }
 }
 
 fn short_op_name(op: u32) -> &'static str {
@@ -1538,20 +1621,23 @@ fn draw_notification_card(
             });
         });
         ui.add_space(4.0);
-        let hint = if show_queue_hint && queue_waiting > 0 {
-            format!("Ещё уведомлений в очереди: {queue_waiting}")
-        } else if ask {
-            "Доступ заблокирован до принятия решения".to_string()
+        let queue_suffix = if show_queue_hint && queue_waiting > 0 {
+            format!(" · ещё в очереди: {queue_waiting}")
         } else {
-            // Live countdown: the card is removed (with a short slide-out)
-            // once the plain-denial lifetime expires.
-            let elapsed = item.created.elapsed().as_secs_f32();
-            let left = (NOTIF_AUTO_CLOSE_SECS as f32 - elapsed).ceil().max(0.0) as u64;
-            if can_manage {
+            String::new()
+        };
+        let hint = if ask {
+            format!("Доступ заблокирован до принятия решения{queue_suffix}")
+        } else {
+            // Remaining lifetime counts only the time this card has been
+            // visible; queued cards are not drawn and keep their full time.
+            let left = item.remaining_secs as u64;
+            let base = if can_manage {
                 format!("Закроется автоматически через {left} с")
             } else {
                 format!("Закроется через {left} с · разрешить доступ может администратор")
-            }
+            };
+            format!("{base}{queue_suffix}")
         };
         let _ = ui.add_sized(
             [ui.available_width(), 14.0],
@@ -1571,6 +1657,10 @@ struct FileGuardApp {
     seen_event_id: i64,
     notifs: Vec<NotifItem>,
     notif_uid: u64,
+    /// Set by `logic` when a minimized/hidden root window has queued a
+    /// one-shot `RequestPaintWhileHidden`; cleared as soon as `ui` actually
+    /// runs so a repaint never causes a continuous full-rate loop.
+    hidden_paint_forced: bool,
     seen_pending: HashSet<i64>,
     muted_pending: HashSet<i64>,
     /// Start of the window slide-in animation while it is shown.
@@ -1621,7 +1711,7 @@ impl FileGuardApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
-        let (tx, rx) = ipc::spawn_worker();
+        let (tx, rx) = ipc::spawn_worker(cc.egui_ctx.clone());
         let now = chrono::Local::now().timestamp_millis();
         let main_hwnd = {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1644,6 +1734,7 @@ impl FileGuardApp {
             seen_event_id: 0,
             notifs: Vec::new(),
             notif_uid: 0,
+            hidden_paint_forced: false,
             seen_pending: HashSet::new(),
             muted_pending: HashSet::new(),
             notif_enter: None,
@@ -2048,7 +2139,11 @@ impl FileGuardApp {
                 n.user_sid = ev.user_sid.clone();
                 n.timestamp_ms = ev.timestamp_ms;
                 n.count = n.count.saturating_add(1);
-                n.created = Instant::now();
+                // A merged event restarts the card's lifetime; the countdown
+                // starts again only while the card is visible.
+                n.visible_for = Duration::ZERO;
+                n.visible_since = None;
+                n.remaining_secs = NOTIF_AUTO_CLOSE_SECS as u32;
                 if let Some(r) = rules.iter().find(|r| r.id == ev.rule_id) {
                     n.rule_name = r.name.clone();
                     n.rule_mode = Some(r.mode);
@@ -2127,7 +2222,9 @@ impl FileGuardApp {
                 checked: true,
             }],
             count: 1,
-            created: Instant::now(),
+            visible_for: Duration::ZERO,
+            visible_since: None,
+            remaining_secs: NOTIF_AUTO_CLOSE_SECS as u32,
             leaving: None,
         });
         true
@@ -3652,10 +3749,13 @@ impl FileGuardApp {
     /// Frameless, always-on-top notification window at the bottom-right of
     /// the work area. It shows a stack (bottom-to-top) of cards: each card is
     /// one application/rule decision with a checkbox list of the protected
-    /// objects it requested. Up to `NOTIF_MAX_VISIBLE` cards that fit the
-    /// work area are visible; the rest wait in the queue. Repeated events and
-    /// new objects are merged into the existing card in place, so the window
-    /// never flickers or re-animates while a program opens several files.
+    /// objects it requested. Only cards that fit completely into the free
+    /// work area are visible (2-3 depending on the screen height, never more
+    /// than `NOTIF_MAX_VISIBLE`); the rest wait hidden in the queue and their
+    /// auto-close countdown does not run until they are shown. Repeated
+    /// events and new objects are merged into the existing card in place, so
+    /// the window never flickers or re-animates while a program opens several
+    /// files.
     ///
     /// The window is a deferred egui viewport: it is painted on its own
     /// render pass, so the main window's font atlas and textures are never
@@ -3699,25 +3799,11 @@ impl FileGuardApp {
             !matches!(n.leaving, Some(t) if now.saturating_duration_since(t) >= Duration::from_secs_f32(LEAVE_SECS))
         });
 
-        // 3. Plain denials are informational and close automatically after
-        //    `NOTIF_AUTO_CLOSE_SECS`: once their lifetime is over they start
-        //    the same short slide-out as a clicked card and are removed below
-        //    after `LEAVE_SECS`.
-        for n in self.notifs.iter_mut() {
-            if n.kind == NotifKind::Denied
-                && n.leaving.is_none()
-                && now.saturating_duration_since(n.created) >= Duration::from_secs(NOTIF_AUTO_CLOSE_SECS)
-            {
-                n.leaving = Some(now);
-            }
-        }
-        // Ask cards never expire on their own: they stay until the user
-        // decides or the prompt is resolved elsewhere (drained in step 2).
-
-        // 4. Work area and visible stack. Cards are bottom-anchored: the first
+        // 3. Work area and visible stack. Cards are bottom-anchored: the first
         //    queue item sits in the bottom-right corner, additional cards are
-        //    added upward until the work area (or 3 cards) is full. The rest
-        //    waits in the queue.
+        //    added upward while the whole stack (including the margins) fits
+        //    into the work area, with at most `NOTIF_MAX_VISIBLE` cards at
+        //    once. Cards that do not fit stay in the queue and are not drawn.
         let scale = ctx
             .input(|i| i.viewport().native_pixels_per_point)
             .unwrap_or_else(|| ctx.pixels_per_point())
@@ -3735,26 +3821,19 @@ impl FileGuardApp {
             }
         };
         let available_h = (wb - wt - NOTIF_MARGIN * 2.0).max(120.0);
-        let mut visible_count = 0usize;
-        let mut total_h = 0.0f32;
-        for n in &self.notifs {
-            if visible_count >= NOTIF_MAX_VISIBLE {
-                break;
-            }
-            let h = notif_card_height(n);
-            let add = if visible_count == 0 { h } else { NOTIF_GAP + h };
-            if visible_count > 0 && total_h + add > available_h {
-                break;
-            }
-            total_h += add;
-            visible_count += 1;
-        }
-        if visible_count == 0 {
-            if let Some(n) = self.notifs.first() {
-                total_h = notif_card_height(n);
-                visible_count = 1;
-            }
-        }
+        let heights: Vec<f32> = self.notifs.iter().map(notif_card_height).collect();
+        let visible_count = notif_fit_count(&heights, available_h);
+        let total_h = notif_stack_height(&heights, visible_count);
+
+        // 4. Plain denials are informational and close automatically after
+        //    `NOTIF_AUTO_CLOSE_SECS` of *visible* time: once their lifetime is
+        //    over they start the same short slide-out as a clicked card and
+        //    are removed after `LEAVE_SECS`. Queued cards and cards pushed
+        //    out of the visible stack are paused, so hidden notifications
+        //    never expire unseen. Ask cards never expire on their own: they
+        //    stay until the user decides or the prompt is resolved elsewhere.
+        advance_notif_visibility(&mut self.notifs, visible_count, now);
+
         let visible_cards: Vec<NotifItem> = self.notifs[..visible_count].to_vec();
         let waiting = self.notifs.len().saturating_sub(visible_count);
         if visible_cards.is_empty() {
@@ -3931,18 +4010,21 @@ impl FileGuardApp {
 
         // 9. Keep both viewports painting while the slide-in/out or geometry
         //    is animating; publish fresh data to the child when it changed.
-        //    Plain denials also need a repaint about once a second so their
-        //    visible countdown ticks and the card closes on time.
+        //    Plain denials also need a periodic repaint so their visible
+        //    countdown ticks and the card closes on time (without spinning at
+        //    the full frame rate while a card just sits there).
         let countdown_running = self
             .notifs
             .iter()
             .take(visible_count)
             .any(|n| n.kind == NotifKind::Denied && n.leaving.is_none());
-        if published_changed || animating || has_leaving || size_changed || pos_changed || countdown_running {
+        if published_changed || animating || has_leaving || size_changed || pos_changed {
             ctx.request_repaint_of(vp_id);
         }
-        if animating || has_leaving || countdown_running {
+        if animating || has_leaving {
             ctx.request_repaint();
+        } else if countdown_running {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
@@ -4504,15 +4586,40 @@ fn setup_style(ctx: &egui::Context) {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for FileGuardApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Runs on every pass, including passes where the main window is
+    /// minimized or occluded and eframe skips `ui`. This keeps the state
+    /// fresh in the background and, while notification cards exist, asks for
+    /// a painted pass so the notification viewport is created, advanced and
+    /// closed on time even with the main window minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(s) = self.rx.try_recv() {
             self.apply_snapshot(s);
         }
 
         // Tray requests (restore the main window / open Settings) and the
         // live status, counters and journal lines published to the tray icon.
+        self.handle_tray(ctx);
+
+        let visible = ctx.input(|i| i.viewport().visible()).unwrap_or(true);
+        if !visible && !self.notifs.is_empty() {
+            // One painted pass per wake-up: `ui` clears the flag below once
+            // it has run, so the next wake-up starts in logic again. While a
+            // card is shown, `show_notification_window` itself schedules the
+            // 200 ms countdown tick (or the next animation frame); this only
+            // lets that wake-up reach a painted pass instead of spinning.
+            if !self.hidden_paint_forced {
+                self.hidden_paint_forced = true;
+                ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint();
+            }
+        } else {
+            self.hidden_paint_forced = false;
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.hidden_paint_forced = false;
         let ctx = ui.ctx().clone();
-        self.handle_tray(&ctx);
 
         // Keep Windows 11 DWM corners in sync with the maximized state:
         // rounded while restored, square while maximized (so the window fills
@@ -4768,5 +4875,198 @@ mod launch_tests {
         let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_DENY_ALL), false);
         assert!(!allow);
         assert!(!deny);
+    }
+}
+
+#[cfg(test)]
+mod notif_tests {
+    use super::*;
+
+    fn card(uid: u64, kind: NotifKind, entries: usize) -> NotifItem {
+        NotifItem {
+            uid,
+            kind,
+            rule_id: 37,
+            process: "cmd.exe".to_string(),
+            pid: 1000 + uid as u32,
+            user: "user".to_string(),
+            user_sid: "S-1-5-21-1".to_string(),
+            reason: FG_REASON_DENY_ALL,
+            timestamp_ms: 0,
+            rule_name: "Секретная папка".to_string(),
+            rule_mode: Some(if kind == NotifKind::Ask { FG_MODE_ASK } else { FG_MODE_DENY_ALL }),
+            event_ids: vec![uid as i64],
+            entries: (0..entries)
+                .map(|i| NotifEntry {
+                    path: format!("C:\\FGTest\\Secret\\f{i}.txt"),
+                    operation: FG_OP_CREATE,
+                    access_mask: 0,
+                    pid: 1000,
+                    timestamp_ms: 0,
+                    event_ids: vec![uid as i64],
+                    latest_event_id: uid as i64,
+                    count: 1,
+                    checked: true,
+                })
+                .collect(),
+            count: 1,
+            visible_for: Duration::ZERO,
+            visible_since: None,
+            remaining_secs: NOTIF_AUTO_CLOSE_SECS as u32,
+            leaving: None,
+        }
+    }
+
+    #[test]
+    fn visible_stack_is_limited_by_free_work_area_height() {
+        let three_rows = 304.0 + 3.0 * NOTIF_ROW_H;
+        assert_eq!(three_rows, 388.0);
+        let one_row = 304.0 + NOTIF_ROW_H;
+        assert_eq!(one_row, 332.0);
+        // 1080p at 125%: 816 pt work area minus two 14 pt margins = 788 pt.
+        // Two 3-row cards (388 + 10 + 388 = 786) fit; a third does not and
+        // stays in the queue instead of being drawn off-screen.
+        assert_eq!(notif_fit_count(&[three_rows; 4], 788.0), 2);
+        assert_eq!(notif_stack_height(&[three_rows; 4], 2), 786.0);
+        // A taller work area shows three cards, never more.
+        assert_eq!(notif_fit_count(&[three_rows; 6], 1184.0), 3);
+        assert_eq!(notif_fit_count(&[three_rows; 6], 3000.0), 3);
+        assert_eq!(notif_stack_height(&[three_rows; 6], 3), 1184.0);
+        // Smaller work areas show fewer cards; one card is always shown and
+        // an empty queue shows nothing.
+        assert_eq!(notif_fit_count(&[three_rows, three_rows], 500.0), 1);
+        assert_eq!(notif_fit_count(&[three_rows], 100.0), 1);
+        assert_eq!(notif_fit_count(&[], 800.0), 0);
+        assert_eq!(notif_stack_height(&[three_rows], 0), 0.0);
+        // Mixed card heights: 332 + 10 + 360 = 702 fits into 750, a third
+        // card does not; 701 is already too small for two cards.
+        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 750.0), 2);
+        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 702.0), 2);
+        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 701.0), 1);
+        // Card height depends only on the visible list rows (1..=3).
+        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 1)), 332.0);
+        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 3)), 388.0);
+        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 40)), 388.0);
+    }
+
+    #[test]
+    fn queued_cards_do_not_spend_auto_close_time_while_hidden() {
+        let t0 = Instant::now();
+        let mut q = vec![
+            card(1, NotifKind::Denied, 1),
+            card(2, NotifKind::Denied, 1),
+            card(3, NotifKind::Denied, 1),
+        ];
+        advance_notif_visibility(&mut q, 2, t0);
+        assert_eq!(q[0].remaining_secs, 18);
+        assert_eq!(q[1].remaining_secs, 18);
+        assert_eq!(q[2].remaining_secs, 18);
+        assert!(q[0].visible_since.is_some());
+        assert!(q[1].visible_since.is_some());
+        assert!(q[2].visible_since.is_none());
+
+        // 10 s visible: only the shown cards count down, the queued one
+        // keeps its full lifetime.
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(10));
+        assert_eq!(q[0].remaining_secs, 8);
+        assert_eq!(q[1].remaining_secs, 8);
+        assert_eq!(q[2].remaining_secs, 18);
+        assert!(q[2].leaving.is_none());
+
+        // The queued card never expires while it stays hidden, even long
+        // after the lifetime of the visible cards is over.
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(60));
+        assert!(q[0].leaving.is_some());
+        assert!(q[1].leaving.is_some());
+        assert!(q[2].leaving.is_none());
+        assert_eq!(q[2].remaining_secs, 18);
+        assert!(q[2].visible_since.is_none());
+    }
+
+    #[test]
+    fn promoted_card_starts_full_lifetime_when_it_becomes_visible() {
+        let t0 = Instant::now();
+        let mut q = vec![
+            card(1, NotifKind::Denied, 1),
+            card(2, NotifKind::Denied, 1),
+            card(3, NotifKind::Denied, 1),
+        ];
+        // Only one card fits; the other two wait in the queue.
+        advance_notif_visibility(&mut q, 1, t0);
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(10));
+        assert_eq!(q[0].remaining_secs, 8);
+        assert_eq!(q[1].remaining_secs, 18);
+        assert_eq!(q[2].remaining_secs, 18);
+
+        // The first card closes after 18 s of visible time.
+        let t1 = t0 + Duration::from_secs(18);
+        advance_notif_visibility(&mut q, 1, t1);
+        assert!(q[0].leaving.is_some());
+        assert!(q[1].leaving.is_none());
+        assert!(q[2].leaving.is_none());
+
+        // Once it slid out and was removed, the next card is promoted and
+        // starts its own full lifetime only now.
+        q.remove(0);
+        let t2 = t1 + Duration::from_millis(300);
+        advance_notif_visibility(&mut q, 1, t2);
+        assert!(q[0].leaving.is_none());
+        assert_eq!(q[0].remaining_secs, 18);
+        assert!(q[0].visible_since.is_some());
+        assert!(q[1].visible_since.is_none());
+
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(10));
+        assert_eq!(q[0].remaining_secs, 8);
+        assert_eq!(q[1].remaining_secs, 18);
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(17));
+        assert!(q[0].leaving.is_none());
+        assert_eq!(q[0].remaining_secs, 1);
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(18));
+        assert!(q[0].leaving.is_some());
+        assert!(q[1].leaving.is_none());
+        assert_eq!(q[1].remaining_secs, 18);
+    }
+
+    #[test]
+    fn card_pushed_out_of_the_visible_stack_pauses_and_resumes() {
+        let t0 = Instant::now();
+        let mut q = vec![card(1, NotifKind::Denied, 1), card(2, NotifKind::Denied, 1)];
+        advance_notif_visibility(&mut q, 2, t0);
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(3));
+        assert_eq!(q[1].remaining_secs, 15);
+        // The stack shrinks (for example the bottom card grew and no longer
+        // leaves room for the second one): the second card is hidden.
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(5));
+        assert_eq!(q[0].remaining_secs, 13);
+        assert_eq!(q[1].remaining_secs, 13);
+        assert!(q[1].visible_since.is_none());
+
+        // While hidden it does not expire with the visible card.
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(25));
+        assert!(q[0].leaving.is_some());
+        assert!(q[1].leaving.is_none());
+        assert_eq!(q[1].remaining_secs, 13);
+
+        // When it is shown again it resumes from 13 s, not from scratch.
+        q.remove(0);
+        let t2 = t0 + Duration::from_secs(26);
+        advance_notif_visibility(&mut q, 1, t2);
+        assert!(q[0].leaving.is_none());
+        assert_eq!(q[0].remaining_secs, 13);
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(8));
+        assert_eq!(q[0].remaining_secs, 5);
+        assert!(q[0].leaving.is_none());
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(13));
+        assert!(q[0].leaving.is_some());
+    }
+
+    #[test]
+    fn ask_cards_never_auto_close() {
+        let t0 = Instant::now();
+        let mut q = vec![card(1, NotifKind::Ask, 1)];
+        advance_notif_visibility(&mut q, 1, t0);
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(600));
+        assert!(q[0].leaving.is_none());
+        assert!(q[0].visible_since.is_none());
     }
 }

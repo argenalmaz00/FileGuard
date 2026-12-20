@@ -202,7 +202,7 @@ fn refresh(event_filter: &EventFilter, stats_filter: &StatsFilter, last: &mut Sn
     last.generation += 1;
 }
 
-fn worker_loop(rx: Receiver<Command>, tx: Sender<Snapshot>) {
+fn worker_loop(rx: Receiver<Command>, tx: Sender<Snapshot>, ctx: eframe::egui::Context) {
     let mut event_filter = EventFilter { limit: 300, offset: 0, ..Default::default() };
     let mut stats_filter = StatsFilter::default();
     let mut last = Snapshot::default();
@@ -249,16 +249,21 @@ fn worker_loop(rx: Receiver<Command>, tx: Sender<Snapshot>) {
         if tx.send(last.clone()).is_err() {
             break;
         }
+        // Wake the UI thread even when its main window is minimized or
+        // hidden: tray content and notification cards are pumped from
+        // `App::logic`, which otherwise only runs on window events.
+        ctx.request_repaint();
     }
 }
 
 /// Starts the IPC worker thread and returns the command sender and snapshot
-/// receiver.
-pub fn spawn_worker() -> (Sender<Command>, Receiver<Snapshot>) {
+/// receiver. Every delivered snapshot wakes the egui context, so a minimized
+/// or hidden main window still processes events and shows notification cards.
+pub fn spawn_worker(ctx: eframe::egui::Context) -> (Sender<Command>, Receiver<Snapshot>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
     let (snap_tx, snap_rx) = mpsc::channel::<Snapshot>();
     let _ = std::thread::Builder::new()
         .name("fg-gui-ipc".into())
-        .spawn(move || worker_loop(cmd_rx, snap_tx));
+        .spawn(move || worker_loop(cmd_rx, snap_tx, ctx));
     (cmd_tx, snap_rx)
 }
