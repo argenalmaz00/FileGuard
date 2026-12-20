@@ -1,0 +1,61 @@
+;
+; FileGuardFilter.inf - installation of the FileGuard MiniFilter driver.
+;
+; Manual/automated installation uses the same registry layout as this INF
+; (see installer/install-driver.ps1).
+;
+[Version]
+Signature="$Windows NT$"
+Class=ActivityMonitor
+ClassGuid={b86dc1c0-3e2a-4f8e-8f5f-6c4f6c4b7a11}
+Provider=%ProviderName%
+CatalogFile=FileGuardFilter.cat
+DriverVer=12/20/2026,1.0.0.0
+PnpLockdown=0
+
+[DestinationDirs]
+DefaultDestDir = 12
+MiniFilter.Instance1 = 12
+
+[DefaultInstall]
+CopyFiles = @FileGuardFilter.sys
+AddReg = MiniFilter.AddRegistry
+
+[DefaultInstall.Services]
+AddService = FileGuardFilter,0x00000002,FileGuardFilter.Service
+
+[FileGuardFilter.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDesc%
+ServiceBinary  = %12%\FileGuardFilter.sys
+ServiceType    = 2
+StartType      = 3
+ErrorControl   = 1
+LoadOrderGroup = "FSFilter Activity Monitor"
+AddReg         = FileGuardFilter.AddRegistry
+
+[FileGuardFilter.AddRegistry]
+HKR,,"SupportedFeatures",0x00010001,0x1
+HKR,,"DebugFlags",0x00010001,0x1
+HKR,,"DefaultAltitude",0x00000000,"370030"
+HKR,"Instances","DefaultInstance",0x00000000,"FileGuard Instance"
+HKR,"Instances\FileGuard Instance","Altitude",0x00000000,"370030"
+HKR,"Instances\FileGuard Instance","Flags",0x00010001,0x0
+
+[MiniFilter.AddRegistry]
+HKR,,"DefaultAltitude",0x00000000,"370030"
+HKR,"Instances","DefaultInstance",0x00000000,"FileGuard Instance"
+HKR,"Instances\FileGuard Instance","Altitude",0x00000000,"370030"
+HKR,"Instances\FileGuard Instance","Flags",0x00010001,0x0
+
+[SourceDisksFiles]
+FileGuardFilter.sys = 1,,,
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[Strings]
+ProviderName = "FileGuard"
+ServiceName  = "FileGuard Filter Driver"
+ServiceDesc  = "FileGuard MiniFilter driver for file access control"
+DiskName     = "FileGuard Installation Media"

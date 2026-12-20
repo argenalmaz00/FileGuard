@@ -1,0 +1,125 @@
+# Сборка и тестирование FileGuard
+
+## Требования
+
+- Windows 11 x64 (тестировалось на сборке 26300), включённый тестовый режим подписи: `bcdedit /set testsigning on` + перезагрузка, `Secure Boot` отключён. Без этого тестово подписанный драйвер не загрузится.
+- Visual Studio Build Tools 2026 + WDK 10.0.28000 (подробности в `docs\ENVIRONMENT.md`).
+- Rust stable (MSVC) 1.98+, Node.js, Python 3.15 (для интеграционных сценариев), Inno Setup 6 (`C:\Program Files (x86)\Inno Setup 6\ISCC.exe`).
+
+## Сборка драйвера
+
+```powershell
+& 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\amd64\MSBuild.exe' `
+  driver\FileGuardFilter\FileGuardFilter.vcxproj /p:Configuration=Debug /p:Platform=x64 /m /nologo /v:minimal
+```
+
+Результат: `driver\FileGuardFilter\build\Debug\FileGuardFilter.sys` и `FileGuardFilter.cer` (тестовый сертификат WDK, которым подписан драйвер). Для Release-сборки замените `Configuration=Debug` на `Release`.
+
+## Сборка Rust-компонентов
+
+```powershell
+cargo build --workspace                 # отладочная сборка (target\debug)
+cargo build --release -p fileguard-service -p fileguard-gui
+cargo test -p fileguard-protocol -p fileguard-core
+```
+
+Бинарники: `target\debug\fileguard-service.exe`, `target\debug\fileguard-gui.exe` (или `target\release\...`).
+
+### Значок приложения и ресурсы GUI
+
+Исходный логотип — `Центральная эмблема FileGuard на прозрачном фоне.png` в корне репозитория. Он не используется сборкой напрямую: скрипт `tools\make_icon.py` (Python 3 + Pillow) обрезает прозрачные поля, центрирует эмблему на квадратном холсте с полем 5 % и записывает `crates\fileguard-gui\assets\fileguard.ico` (кадры 16, 20, 24, 32, 40, 48, 64, 128, 256 px, 32-бит BMP) и `crates\fileguard-gui\assets\icon_64.rgba` (64×64 RGBA без премультипликации для egui):
+
+```powershell
+& 'C:\Program Files\Python315\python.exe' tools\make_icon.py
+```
+
+`crates\fileguard-gui\build.rs` находит `rc.exe` (переменная `RC` либо самый новый x64-инструментарий в `%ProgramFiles(x86)%\Windows Kits\10\bin\<версия>\x64\rc.exe`), компилирует `assets\fileguard.rc` (`1 ICON "assets\\fileguard.ico"`) в `%OUT_DIR%\fileguard_icon.res` и передаёт его MSVC-линкеру через `cargo:rustc-link-arg-bins=...` вместе с `/MANIFEST:EMBED` и `/MANIFESTUAC:level='asInvoker' uiAccess='false'`. Если `rc.exe` не найден, сборка выдаёт предупреждение, а значок exe не встраивается (сам GUI при этом собирается). Встроенный ресурс id 1 загружает трей (`LoadImageW`), его же показывают проводник, панель задач и ярлыки; заголовок окна получает значок из `icon_64.rgba` через `ViewportBuilder::with_icon`.
+
+Диагностика трея: запуск GUI с переменной окружения `FILEGUARD_TRAY_DEBUG=1` пишет `%TEMP%\fileguard-gui-tray.log` (добавление значка, применённая подсказка, команда меню, скрытие/восстановление окна, остановка потока трея).
+
+## Установка для разработки
+
+1. Установить драйвер (от имени администратора):
+
+```powershell
+installer\install-driver.ps1 -SysPath driver\FileGuardFilter\build\Debug\FileGuardFilter.sys -Startup demand
+```
+
+2. Запустить службу в консольном режиме или зарегистрировать службу Windows:
+
+```powershell
+# Вариант А: консольный режим (как в тестах)
+Start-Process target\debug\fileguard-service.exe -ArgumentList '--console' -WindowStyle Hidden
+
+# Вариант Б: служба Windows (LocalSystem, автозапуск)
+installer\install-service.ps1 -Action install -ServiceExe target\debug\fileguard-service.exe
+```
+
+Внимание: одновременно может работать только один экземпляр службы (порт драйвера принимает одного клиента).
+
+3. Запустить GUI:
+
+```powershell
+Start-Process target\debug\fileguard-gui.exe
+```
+
+## Обновление уже загруженного драйвера
+
+```powershell
+# от имени администратора
+installer\install-service.ps1 -Action prepare        # остановить консольную службу и FileGuardService
+fltmc unload FileGuardFilter                         # или: sc stop FileGuardFilter
+Copy-Item driver\FileGuardFilter\build\Debug\FileGuardFilter.sys C:\Windows\System32\drivers\ -Force
+sc start FileGuardFilter
+```
+
+Затем заново запустить службу (`--console` или `install-service.ps1 -Action install`).
+
+## Тесты
+
+```powershell
+# Полный набор (самоповышение через UAC), ~несколько минут; использует C:\FGTest, том E: (VHD)
+powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1
+
+# Проверки ограничений для обычного пользователя (запускать БЕЗ прав администратора)
+powershell -ExecutionPolicy Bypass -File tests\nonadmin-checks.ps1
+
+# Сценарии (каждый самоповышается, создаёт свои правила и убирает их в finally)
+powershell -ExecutionPolicy Bypass -File tests\scenarios\chrome-scenario.ps1
+powershell -ExecutionPolicy Bypass -File tests\scenarios\python-scenario.ps1
+powershell -ExecutionPolicy Bypass -File tests\scenarios\ask-scenario.ps1
+
+# Демонстрационные правила и события для GUI (создаёт правила «Данные Chrome»,
+# «Документы отдела», «Загрузки», «Личные файлы Python», «Публичные файлы»)
+powershell -ExecutionPolicy Bypass -File tests\scenarios\demo-gui.ps1
+powershell -ExecutionPolicy Bypass -File tests\scenarios\demo-cleanup.ps1
+```
+
+Подготовка фикстур: `tests\setup-fixture.ps1` (каталог `C:\FGTest`), `tests\setup-vhd.ps1` (виртуальный диск `E:`). Результаты основных тестов сохраняются в `tests\last-run.log`, `tests\last-run.json`, `tests\last-run.summary.txt` (полный набор — 238 проверок), проверок без администратора — в `tests\nonadmin-last-run.*` (38 проверок). Юнит-тесты GUI: `cargo test -p fileguard-gui` (включая проверку встроенного звукового WAV).
+
+Особенности PowerShell 5.1: скрипты с кириллицей должны быть в UTF-8 **с BOM** (в том числе `installer\install-service.ps1`, который выполняется установщиком); вывод нативных утилит с перенаправлением stderr требует `$ErrorActionPreference = 'Continue'` или `cmd /c ... 2>nul`.
+
+## Сборка установщика
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
+```
+
+Скрипт собирает release-бинарники, копирует их вместе с драйвером, сертификатом и скриптами установки в `installer\payload\`, проверяет, что `.sys` подписан прилагаемым `.cer`, и запускает `ISCC.exe`. Результат — `installer\output\FileGuard-Setup-0.1.0.exe`. Звуковой сигнал (`crates\fileguard-gui\assets\alert.wav`) и значок (`crates\fileguard-gui\assets\fileguard.ico`, ресурс id 1) встраиваются в `fileguard-gui.exe` (первый — через `include_bytes!`, второй — через `rc.exe`/линкер), поэтому в payload отдельными файлами не входят; GUI имеет манифест `asInvoker` (повышение прав — только по кнопке «Запустить от имени администратора»). Для значка установщика `fileguard.ico` дополнительно копируется в `installer\payload\fileguard.ico`: `FileGuard.iss` задаёт `SetupIconFile=payload\fileguard.ico` (значок установщика) и `UninstallDisplayIcon={app}\bin\fileguard-gui.exe` (значок деинсталлятора и «Приложения и возможности»); ярлыки «Пуск» и рабочего стола указывают на exe и получают его встроенный значок.
+
+Установка (требует прав администратора): запуск `FileGuard-Setup-0.1.0.exe` (или `FileGuard-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). Установщик:
+
+1. останавливает консольный экземпляр службы и предыдущую `FileGuardService`;
+2. устанавливает драйвер `FileGuardFilter` (тип запуска `system`), добавляет сертификат в `TrustedPublisher` и `Root`;
+3. регистрирует и запускает службу `FileGuardService` (`LocalSystem`, автозапуск), создаёт `C:\ProgramData\FileGuard` с защищённым ACL;
+4. копирует GUI в `C:\Program Files\FileGuard\bin`, создаёт ярлыки.
+
+Шаги [Code] установщика (`RunPs`) запускают PowerShell через `ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe')`; ошибка любого шага прерывает установку (в тихом режиме — записью в `/LOG=<файл>`). Проверка после установки: служба `FileGuardService` в состоянии `RUNNING` (`sc query FileGuardService`), драйвер `FileGuardFilter` — `RUNNING`, RPC `get_overview` возвращает `driver.connected=true`, `driver.abi_version=4`, блокировка и точечные исключения работают.
+
+Удаление: «Параметры → Приложения» или `unins000.exe` в каталоге установки (можно тихо: `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) — останавливает и удаляет службу и драйвер, удаляет сертификат и `C:\ProgramData\FileGuard`.
+
+## Структура данных
+
+- `C:\ProgramData\FileGuard\fileguard.db` — база SQLite (WAL), таблицы `rules`, `rule_paths`, `rule_processes`, `rule_deny_processes`, `rule_exceptions`, `events`, `audit_log`, `meta`.
+- `C:\ProgramData\FileGuard\fileguard-service.log` — журнал службы.
+- Доступ к каталогу и файлам — только SYSTEM и Administrators.

@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fileguard-protocol",
+    "crates/fileguard-core",
+    "crates/fileguard-service",
+    "crates/fileguard-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["FileGuard Team"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = true

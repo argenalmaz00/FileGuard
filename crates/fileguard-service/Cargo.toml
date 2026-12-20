@@ -1,0 +1,28 @@
+[package]
+name = "fileguard-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fileguard-service"
+path = "src/main.rs"
+
+[dependencies]
+fileguard-protocol = { path = "../fileguard-protocol" }
+fileguard-core = { path = "../fileguard-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+windows-service = "0.8"
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_IO",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_SystemServices",
+] }
+rusqlite = { version = "0.44", features = ["bundled"] }

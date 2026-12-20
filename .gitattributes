@@ -1,0 +1,10 @@
+# Binary assets and build outputs: never apply EOL conversion
+*.png binary
+*.ico binary
+*.rgba binary
+*.wav binary
+*.sys binary
+*.cer binary
+*.pdb binary
+*.obj binary
+*.res binary

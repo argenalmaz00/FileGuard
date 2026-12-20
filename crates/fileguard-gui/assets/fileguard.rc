@@ -1,0 +1,3 @@
+// FileGuard application icon (generated from the emblem PNG by tools\make_icon.py).
+// Resource id 1 is what Explorer, shortcuts, the taskbar and the tray loader use.
+1 ICON "assets\\fileguard.ico"

@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+
+# Driver build artifacts (MSBuild/WDK)
+/driver/FileGuardFilter/build/
+
+# Installer build artifacts
+/installer/payload/
+/installer/output/
+
+# Test run artifacts
+/tests/last-run.*
+/tests/nonadmin-last-run.*
+/tests/scenarios/*-run.log
+/tests/scenarios/chrome-scenario.json
+/tests/scenarios/demo-gui-rules.json
