@@ -10,6 +10,7 @@
 
 mod driver;
 mod ipc;
+mod protect;
 mod state;
 mod storage;
 mod users;
@@ -17,7 +18,7 @@ mod users;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType};
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -35,7 +36,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--console" || a == "-c") {
         let stop = Arc::new(AtomicBool::new(false));
-        match spawn_worker(stop) {
+        match spawn_worker(stop, false) {
             Ok(handle) => {
                 let _ = handle.join();
             }
@@ -81,10 +82,16 @@ fn run_service() -> WinServiceResult<()> {
     let stop_for_handler = stop.clone();
     let event_handler = move |control| -> ServiceControlHandlerResult {
         match control {
-            ServiceControl::Stop | ServiceControl::Shutdown => {
+            // Only OS shutdown is accepted. `sc stop`, Task Manager and
+            // `ControlService(STOP)` are rejected by the SCM because STOP is
+            // not advertised in `controls_accepted` below; the handler also
+            // refuses it explicitly. A system shutdown still stops the
+            // service cleanly (data is flushed, worker joins).
+            ServiceControl::Shutdown => {
                 stop_for_handler.store(true, Ordering::SeqCst);
                 ServiceControlHandlerResult::NoError
             }
+            ServiceControl::Stop => ServiceControlHandlerResult::NotImplemented,
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             _ => ServiceControlHandlerResult::NotImplemented,
         }
@@ -98,7 +105,7 @@ fn run_service() -> WinServiceResult<()> {
         Duration::from_secs(5),
     ))?;
 
-    let worker = match spawn_worker(stop.clone()) {
+    let worker = match spawn_worker(stop.clone(), true) {
         Ok(h) => h,
         Err(e) => {
             log_line(&format!("Ошибка запуска: {e}"));
@@ -113,9 +120,12 @@ fn run_service() -> WinServiceResult<()> {
         }
     };
 
+    // Advertise SHUTDOWN only: rejecting STOP means `sc stop`/Task Manager
+    // fail with "service cannot accept control" even independently of the
+    // hardened service DACL.
     status_handle.set_service_status(status(
         ServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        ServiceControlAccept::SHUTDOWN,
         ServiceExitCode::Win32(0),
         0,
         Duration::from_secs(0),
@@ -144,11 +154,24 @@ fn run_service() -> WinServiceResult<()> {
 }
 
 /// Opens storage, starts the IPC listener and the driver polling worker.
-fn spawn_worker(stop: Arc<AtomicBool>) -> Result<std::thread::JoinHandle<()>, String> {
+///
+/// `self_protect` is true only when running under the SCM as LocalSystem.
+/// In `--console` mode it is false: the worker never touches SCM services,
+/// never clears the maintenance marker and never applies self-protection.
+fn spawn_worker(
+    stop: Arc<AtomicBool>,
+    self_protect: bool,
+) -> Result<std::thread::JoinHandle<()>, String> {
     harden_data_dir();
     let path = db_path();
     let storage = Arc::new(Storage::open(&path)?);
     let core = Arc::new(Mutex::new(Core::new(storage)));
+    // Clear a stale maintenance marker and apply self-protection BEFORE
+    // serving IPC clients, so the service is hardened as early as possible.
+    if self_protect {
+        protect::clear_maintenance_marker();
+        protect::apply_all();
+    }
     ipc::spawn_listener(core.clone());
 
     let handle = std::thread::Builder::new()
@@ -159,6 +182,7 @@ fn spawn_worker(stop: Arc<AtomicBool>) -> Result<std::thread::JoinHandle<()>, St
                 std::process::id(),
                 path.display()
             ));
+            let mut last_watchdog = Instant::now();
             while !stop.load(Ordering::SeqCst) {
                 let note = {
                     let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,6 +190,11 @@ fn spawn_worker(stop: Arc<AtomicBool>) -> Result<std::thread::JoinHandle<()>, St
                 };
                 if let Some(n) = note {
                     log_line(&n);
+                }
+                if self_protect && last_watchdog.elapsed() >= Duration::from_secs(2) {
+                    // Never called while holding the Core lock.
+                    protect::watchdog_tick();
+                    last_watchdog = Instant::now();
                 }
                 for _ in 0..8 {
                     if stop.load(Ordering::SeqCst) {

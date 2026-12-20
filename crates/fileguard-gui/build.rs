@@ -33,12 +33,12 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/fileguard.rc");
     println!("cargo:rerun-if-changed=assets/fileguard.ico");
 
-    // The GUI runs with the caller's normal token (`asInvoker`) so an
-    // ordinary user can open monitoring and answer "ask user" prompts. The
-    // privilege split is enforced by the service: policy changes and
-    // unblocking plain denials require an elevated administrator token.
-    // "Запустить от имени администратора" in the GUI re-launches it elevated.
-    // The manifest is embedded by the MSVC linker.
+    // The GUI runs with the caller's normal token (`asInvoker`) and never
+    // relaunches itself elevated: it is a pure client of the service. The
+    // privilege split is enforced by the service (`ServiceInfo::can_manage`):
+    // an elevated client or the installed GUI under an administrator account
+    // may change policy; ordinary users get read-only monitoring and can
+    // answer "ask user" prompts. The manifest is embedded by the MSVC linker.
     #[cfg(target_env = "msvc")]
     {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");

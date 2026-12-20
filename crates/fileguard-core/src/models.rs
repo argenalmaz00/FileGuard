@@ -118,6 +118,27 @@ pub struct ServiceInfo {
     pub data_dir: String,
     pub driver_path: String,
     pub install_dir: String,
+    /// The service authorizes this client to change rules, settings and
+    /// protection: the client token is elevated, or the client is the genuine
+    /// installed FileGuard GUI executable running under an account that is a
+    /// member of Administrators. Decided by the service, not by the GUI.
+    #[serde(default)]
+    pub can_manage: bool,
+    /// The client process token is elevated (administrator).
+    #[serde(default)]
+    pub elevated: bool,
+    /// The client process image is the installed FileGuard GUI executable.
+    #[serde(default)]
+    pub trusted_client: bool,
+    /// GUI autostart registration exists and matches the expected command.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Expected autostart command: quoted GUI path followed by `--autostart`.
+    #[serde(default)]
+    pub autostart_command: String,
+    /// The service runs under the SCM with self-protection applied.
+    #[serde(default)]
+    pub self_protected: bool,
 }
 
 // ---- Access mask helpers ---------------------------------------------------

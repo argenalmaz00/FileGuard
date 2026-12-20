@@ -18,6 +18,10 @@
 //!    a context menu with the single command "Настройки"
 //!    (`ACTION_SETTINGS`). Closing the menu or the popup never exits the
 //!    application.
+//!  * A second GUI launch does not start another process: it posts
+//!    `WM_TRAY_ACTIVATE` to the running instance's tray window
+//!    (`activate_existing`), which restores the main window (`ACTION_OPEN`).
+//!    An `--autostart` second launch exits silently instead.
 //!
 //! The icon is re-added automatically after an Explorer restart
 //! (`TaskbarCreated`) and removed on exit (`NIM_DELETE`).
@@ -47,18 +51,19 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, DrawIconEx, GetCursorPos, GetMessageW, GetSystemMetrics,
-    KillTimer, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
-    DI_NORMAL, HICON, HTTRANSPARENT, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
-    MA_NOACTIVATE, MF_STRING, MSG, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_NULL, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, FindWindowW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadIconW, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetMenuDefaultItem, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, UpdateLayeredWindow, ASFW_ANY, DI_NORMAL, HICON, HTTRANSPARENT, HWND_TOPMOST,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE, MF_STRING, MSG, SM_CXSCREEN,
+    SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_NULL,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TRAY_UID: u32 = 1;
@@ -69,6 +74,10 @@ const WM_TRAY_ICON: u32 = 0x8000 + 1;
 const WM_TRAY_REFRESH: u32 = 0x8000 + 2;
 /// Removes the icon and ends the tray message loop (posted by `Drop`).
 const WM_TRAY_QUIT: u32 = 0x8000 + 3;
+/// Posted by a second GUI launch to the already running instance: restore
+/// and focus its main window (`ACTION_OPEN`), even if it was started hidden
+/// by the `--autostart` Run entry. Sent by `activate_existing`.
+const WM_TRAY_ACTIVATE: u32 = WM_APP + 5;
 
 /// `WM_USER + 1`: keyboard selection, same numeric value as `NIN_SELECT + 1`.
 const NIN_KEYSELECT: u32 = 0x0401;
@@ -506,6 +515,38 @@ impl Drop for Tray {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Activates the already running FileGuard GUI instance (single-instance
+/// hand-off from a second launch). Finds its hidden tray window class,
+/// grants this process the right to hand over the foreground and posts
+/// `WM_TRAY_ACTIVATE`, which makes the owner restore and focus its main
+/// window. Retries for up to ~3 s to cover the startup race with a freshly
+/// launched instance. Returns `true` when the message was posted.
+pub fn activate_existing() -> bool {
+    let class = to_wide(TRAY_CLASS);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        // SAFETY: `class` is a valid NUL-terminated UTF-16 class name; an
+        // empty window title matches any window of that class.
+        let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        if !hwnd.is_null() {
+            // SAFETY: `hwnd` was returned by FindWindowW. The existing
+            // instance's tray window restores its own main window; allowing
+            // it to take the foreground makes SetForegroundWindow succeed.
+            unsafe {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(hwnd, WM_TRAY_ACTIVATE, 0, 0);
+            }
+            debug_log("posted WM_TRAY_ACTIVATE to existing instance");
+            return true;
+        }
+        if Instant::now() >= deadline {
+            debug_log("activate_existing: no running tray window found");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1753,6 +1794,13 @@ unsafe extern "system" fn tray_wndproc(
             refresh_popup(shared);
             0
         }
+        WM_TRAY_ACTIVATE => {
+            // A second launch asks this (possibly hidden or tray-only)
+            // instance to show its main window.
+            hide_popup(shared, "activate-external");
+            request_action(shared, ACTION_OPEN);
+            0
+        }
         WM_TRAY_QUIT => {
             hide_popup(shared, "quit");
             remove_icon(hwnd, shared, true);
@@ -2001,6 +2049,16 @@ mod tests {
         // the notification callback or its event codes.
         assert_ne!(WM_TRAY_ICON, WM_TRAY_REFRESH);
         assert_ne!(WM_TRAY_REFRESH, WM_TRAY_QUIT);
+    }
+
+    #[test]
+    fn activate_message_is_a_distinct_private_tray_message() {
+        assert_eq!(WM_TRAY_ACTIVATE, WM_APP + 5);
+        assert_eq!(WM_TRAY_ACTIVATE, 0x8005);
+        assert_ne!(WM_TRAY_ACTIVATE, WM_TRAY_ICON);
+        assert_ne!(WM_TRAY_ACTIVATE, WM_TRAY_REFRESH);
+        assert_ne!(WM_TRAY_ACTIVATE, WM_TRAY_QUIT);
+        assert_ne!(WM_TRAY_ACTIVATE, TASKBAR_CREATED.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -3,6 +3,10 @@
 //! FileGuard GUI: Russian-language egui/eframe desktop client for the
 //! FileGuard service. Talks to the service over the local control pipe
 //! (see `ipc.rs`); all protection decisions are taken in the kernel driver.
+//!
+//! The GUI is a pure client: it never elevates or relaunches itself. Whether
+//! the user may change rules, settings and protection is decided by the
+//! service (`ServiceInfo::can_manage`); the client only renders that state.
 
 mod ipc;
 mod sound;
@@ -81,54 +85,46 @@ const NOTIF_MAX_QUEUE: usize = 24;
 // Small utilities
 // ---------------------------------------------------------------------------
 
-fn is_elevated() -> bool {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    // SAFETY: valid pseudo handle and out-pointers owned by this function.
-    unsafe {
-        let mut tok: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
-            return false;
-        }
-        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut len = 0u32;
-        let ok = GetTokenInformation(
-            tok,
-            TokenElevation,
-            &mut elev as *mut TOKEN_ELEVATION as *mut c_void,
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        );
-        CloseHandle(tok);
-        ok != 0 && elev.TokenIsElevated != 0
-    }
+/// True when the process was started by the HKLM Run autostart entry, i.e.
+/// with the `--autostart` switch. Such a launch only puts the GUI into the
+/// notification area; it must not open or focus the main window at logon.
+fn is_autostart_launch(args: &[String]) -> bool {
+    args.iter().any(|a| a.eq_ignore_ascii_case("--autostart"))
 }
 
-/// Re-launches the GUI elevated through UAC ("Запустить от имени
-/// администратора"). On success the current, non-elevated instance exits; if
-/// the user declines the UAC prompt this instance simply stays open.
-fn relaunch_elevated() {
-    use std::os::windows::ffi::OsStrExt;
-    let Ok(exe) = std::env::current_exe() else {
-        return;
+/// Acquires the session-local single-instance mutex. Returns `None` when
+/// another FileGuard GUI already owns it. On success the returned handle is
+/// kept open for the whole process lifetime (the OS releases the mutex on
+/// exit or crash, so there is no stale state to clean up).
+///
+/// If the mutex cannot be created at all, `Some(null)` is returned and the
+/// GUI runs without single-instance protection instead of refusing to start.
+fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
     };
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let path: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: both strings are valid NUL-terminated UTF-16; no output buffers.
-    let r = unsafe {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-        )
-    };
-    if r as usize > 32 {
-        std::process::exit(0);
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "Local\\FileGuardGuiInstance\0".encode_utf16().collect();
+    // SAFETY: `name` is a valid NUL-terminated UTF-16 string; the mutex has no
+    // security descriptor and is not initially owned.
+    unsafe {
+        let handle: HANDLE = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            // ERROR_ACCESS_DENIED means the mutex exists but was created by a
+            // GUI with a different token (e.g. an elevated instance): treat it
+            // as already running. Any other failure falls back to starting
+            // without single-instance protection instead of refusing to run.
+            if GetLastError() == ERROR_ACCESS_DENIED {
+                return None;
+            }
+            return Some(std::ptr::null_mut());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            None
+        } else {
+            Some(handle)
+        }
     }
 }
 
@@ -504,9 +500,11 @@ fn success_button(text: &str) -> egui::Button<'static> {
 
 /// "Разрешить" button of a blocked notification. When `shield` is set, the
 /// Windows UAC shield is shown before the label: allowing a plain denial
-/// changes the protection rule and requires an elevated administrator token.
-/// For "ask user" prompts (mode 4) the shield is omitted because an ordinary
-/// user answers them directly.
+/// changes the protection rule, which a read-only client cannot do. The
+/// shield therefore only appears when the service did not grant this client
+/// management rights (`ServiceInfo::can_manage`). For "ask user" prompts
+/// (mode 4) the shield is omitted because an ordinary user answers them
+/// directly.
 fn allow_button(label: &str, shield: Option<&egui::TextureHandle>, size: f32) -> egui::Button<'static> {
     let text = RichText::new(label.to_owned())
         .size(size)
@@ -975,7 +973,8 @@ struct NotifShared {
     waiting: usize,
     /// Total height of the stacked cards in logical points.
     total_h: f32,
-    elevated: bool,
+    /// The service authorized this client to change rules and settings.
+    can_manage: bool,
     connected: bool,
 }
 
@@ -995,7 +994,7 @@ impl NotifView {
                 cards: Vec::new(),
                 waiting: 0,
                 total_h: 0.0,
-                elevated: false,
+                can_manage: false,
                 connected: false,
             },
             icons: HashMap::new(),
@@ -1008,16 +1007,18 @@ impl NotifView {
 /// Availability of the "Разрешить" and "В чёрный список" actions for an
 /// event/notification, with explanatory tooltips when disabled.
 ///
-/// Privilege model:
+/// Privilege model (decided by the service, see `ServiceInfo::can_manage`):
 ///  * "ask user" prompts (rule mode 4) are runtime questions to the person at
-///    the console: an ordinary, non-elevated user may allow the requested
-///    objects or keep them blocked;
+///    the console: an ordinary user may allow the requested objects or keep
+///    them blocked;
 ///  * a plain denial from a blocking rule (allow-list, deny-list, trusted
 ///    only, deny-all) is policy enforcement. Allowing the application changes
-///    the rule, so it requires an elevated (administrator) GUI. The service
-///    enforces the same split, so this is not only a UI restriction.
+///    the rule, so the service only accepts it from a client it trusts to
+///    manage (`can_manage`: elevated token or the installed GUI under an
+///    administrator account). A read-only client sees the action disabled
+///    with an explanatory hint; the GUI never relaunches itself elevated.
 fn notif_button_flags(
-    elevated: bool,
+    can_manage: bool,
     connected: bool,
     process: &str,
     rule_mode: Option<u32>,
@@ -1044,22 +1045,22 @@ fn notif_button_flags(
         ),
         Some(FG_MODE_ASK) if ask => (
             true,
-            elevated,
+            can_manage,
             "",
-            if elevated {
+            if can_manage {
                 ""
             } else {
                 "Добавление в чёрный список требует прав администратора"
             },
         ),
         Some(_) => {
-            if elevated {
+            if can_manage {
                 (true, true, "", "")
             } else {
                 (
                     false,
                     false,
-                    "Разрешение доступа по этому правилу требует прав администратора: запустите FileGuard от имени администратора",
+                    "Разрешение доступа по этому правилу требует прав администратора: служба не выдала этому клиенту права управления",
                     "Изменение правил требует прав администратора",
                 )
             }
@@ -1101,8 +1102,9 @@ fn exe_texture(
 }
 
 /// Returns (and caches) the Windows UAC shield used on the "Разрешить" button
-/// of blocked notifications. It marks actions that need an elevated
-/// administrator token, exactly like UAC shields elsewhere in Windows.
+/// of blocked notifications. It marks actions that need administrator
+/// permission, exactly like UAC shields elsewhere in Windows. Shown only when
+/// this read-only client cannot manage rules itself.
 fn shield_texture(
     icons: &mut HashMap<String, Option<egui::TextureHandle>>,
     ctx: &egui::Context,
@@ -1203,7 +1205,7 @@ fn draw_notification_card(
     queue_waiting: usize,
     show_queue_hint: bool,
     interactive: bool,
-    elevated: bool,
+    can_manage: bool,
     connected: bool,
     icons: &mut HashMap<String, Option<egui::TextureHandle>>,
     toggles: &mut Vec<(Option<String>, bool)>,
@@ -1489,12 +1491,14 @@ fn draw_notification_card(
 
         // ---- actions: allow checked objects, keep blocked, blacklist
         let (allow_ok, deny_ok, _, _) =
-            notif_button_flags(elevated, connected, &item.process, item.rule_mode, ask);
-        // Allowing a plain denial changes the rule and needs an administrator
-        // token (the service enforces this). Mark the button with the Windows
-        // UAC shield so that requirement is visible at a glance, both when the
-        // button is active (elevated GUI) and when it is disabled.
+            notif_button_flags(can_manage, connected, &item.process, item.rule_mode, ask);
+        // Allowing a plain denial changes the rule and only the service can
+        // authorize that. Mark the button with the Windows UAC shield when the
+        // client is read-only, so the requirement is visible at a glance on
+        // the disabled button. A client with `can_manage` (including a
+        // non-elevated administrator client) acts directly, without a shield.
         let admin_allow = !ask
+            && !can_manage
             && connected
             && !item.process.trim().is_empty()
             && matches!(item.rule_mode, Some(m) if m != FG_MODE_DENY_ALL);
@@ -1543,7 +1547,7 @@ fn draw_notification_card(
             // once the plain-denial lifetime expires.
             let elapsed = item.created.elapsed().as_secs_f32();
             let left = (NOTIF_AUTO_CLOSE_SECS as f32 - elapsed).ceil().max(0.0) as u64;
-            if elevated {
+            if can_manage {
                 format!("Закроется автоматически через {left} с")
             } else {
                 format!("Закроется через {left} с · разрешить доступ может администратор")
@@ -1562,7 +1566,6 @@ struct FileGuardApp {
     rx: Receiver<Snapshot>,
     snap: Snapshot,
     page: Page,
-    elevated: bool,
     // notification window queue (ask-mode confirmations + plain denials)
     notif_ready: bool,
     seen_event_id: i64,
@@ -1637,7 +1640,6 @@ impl FileGuardApp {
             rx,
             snap: Snapshot::default(),
             page: Page::Overview,
-            elevated: is_elevated(),
             notif_ready: false,
             seen_event_id: 0,
             notifs: Vec::new(),
@@ -1681,6 +1683,14 @@ impl FileGuardApp {
     }
 
     // ---- IPC helpers -------------------------------------------------------
+
+    /// The service authorized this client to change rules, settings and
+    /// protection. Decided entirely by the service (`ServiceInfo::can_manage`),
+    /// so a non-elevated administrator client can manage directly while an
+    /// ordinary user gets a read-only UI.
+    fn can_manage(&self) -> bool {
+        self.snap.connected && self.snap.info.can_manage
+    }
 
     /// Polls tray requests and publishes the current status, counters and
     /// journal lines to the notification-area icon (the tray deduplicates
@@ -2127,7 +2137,7 @@ impl FileGuardApp {
     fn handle_event_action(&mut self, ev: &EventRecord, action: NotifAction, rules: &[Rule]) {
         let mode = rules.iter().find(|r| r.id == ev.rule_id).map(|r| r.mode);
         let (allow_ok, deny_ok, _, _) =
-            notif_button_flags(self.elevated, self.snap.connected, &ev.process, mode, true);
+            notif_button_flags(self.can_manage(), self.snap.connected, &ev.process, mode, true);
         match action {
             NotifAction::Allow if allow_ok => {
                 // A prompt is answered per object: the requested object is
@@ -2159,7 +2169,7 @@ impl FileGuardApp {
     fn apply_notif_action(&mut self, item: &NotifItem, action: NotifAction) {
         let ask = item.kind == NotifKind::Ask;
         let (allow_ok, deny_ok, _, _) =
-            notif_button_flags(self.elevated, self.snap.connected, &item.process, item.rule_mode, ask);
+            notif_button_flags(self.can_manage(), self.snap.connected, &item.process, item.rule_mode, ask);
         match action {
             NotifAction::AllowPaths if allow_ok => {
                 let paths = item.checked_paths();
@@ -2351,8 +2361,8 @@ impl FileGuardApp {
                             badge(ui, "ДРАЙВЕР НЕ ПОДКЛЮЧЁН", RED, RED_DARK);
                         }
                     }
-                    if !self.elevated {
-                        badge(ui, "ОГРАНИЧЕННЫЙ РЕЖИМ", AMBER, AMBER_DARK);
+                    if connected && !snap.info.can_manage {
+                        badge(ui, "ТОЛЬКО ПРОСМОТР", AMBER, AMBER_DARK);
                     }
                     let pending_n = snap.overview.pending.len();
                     if pending_n > 0 {
@@ -2471,46 +2481,13 @@ impl FileGuardApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(18)))
             .show(root, |ui| {
-                if !self.elevated {
-                    ui.horizontal(|ui| {
-                        let w = ui.available_width();
-                        Frame::NONE
-                            .fill(AMBER_DARK)
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(146, 108, 26)))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                // Clamped: while the window is minimized egui
-                                // lays out at zero width (a negative width panics).
-                                ui.set_width((w - 26.0).max(0.0));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new("Запущено без прав администратора: доступны просмотр и ответы на запросы «Спрашивать пользователя». Изменение правил, настроек и разрешение блокировок выполняются от имени администратора.")
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(253, 230, 138)),
-                                    );
-                                    let shield = shield_texture(&mut self.exe_icons, ui.ctx());
-                                    let relaunch = match shield {
-                                        Some(tex) => {
-                                            let img = egui::Image::new(egui::load::SizedTexture::new(
-                                                tex.id(),
-                                                egui::vec2(16.0, 16.0),
-                                            ));
-                                            egui::Button::new((img, RichText::new("Запустить от имени администратора")))
-                                        }
-                                        None => egui::Button::new("Запустить от имени администратора"),
-                                    };
-                                    if ui.add(relaunch).clicked() {
-                                        // Remove the notification-area icon
-                                        // before this process exits; the
-                                        // elevated instance starts its own.
-                                        self.tray = None;
-                                        relaunch_elevated();
-                                    }
-                                });
-                            });
-                    });
-                    ui.add_space(8.0);
+                if snap.connected && !snap.info.can_manage {
+                    self.banner(
+                        ui,
+                        "Клиент FileGuard работает в режиме просмотра: изменение правил, настроек и защита доступны только администратору. Доступны просмотр журнала и ответы на запросы «Спрашивать пользователя».",
+                        AMBER_DARK,
+                        Color32::from_rgb(253, 230, 138),
+                    );
                 }
                 if !snap.connected {
                     self.banner(
@@ -2640,14 +2617,14 @@ impl FileGuardApp {
                     .color(MUTED),
                 );
                 ui.add_space(10.0);
-                let can = self.elevated && snap.connected;
+                let can = snap.connected && snap.info.can_manage;
                 let label = if ov.protection_enabled { "Отключить защиту" } else { "Включить защиту" };
                 let btn = if ov.protection_enabled { danger_button(label) } else { accent_button(label) };
                 if ui.add_enabled(can, btn).clicked() {
                     let op = self.begin_op(if ov.protection_enabled { "Защита отключена" } else { "Защита включена" });
                     self.send(Command::SetProtection { op, enabled: !ov.protection_enabled });
                 }
-                if !self.elevated {
+                if !can {
                     ui.label(RichText::new("Требуются права администратора").size(11.5).color(AMBER));
                 }
                 ui.add_space(8.0);
@@ -2680,12 +2657,13 @@ impl FileGuardApp {
 
     fn page_files(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
+        let can_manage = snap.connected && snap.info.can_manage;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 page_header(ui, "Защищённые файлы", "Все объекты, включённые в правила защиты: файлы, папки и целые диски");
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if ui.add(accent_button("+ Добавить защиту")).clicked() {
+                if ui.add_enabled(can_manage, accent_button("+ Добавить защиту")).clicked() {
                     self.add_chooser = true;
                 }
             });
@@ -2725,7 +2703,7 @@ impl FileGuardApp {
                     );
                     let _ = r.on_hover_text(path);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_edit = self.elevated && snap.connected;
+                        let can_edit = snap.connected && snap.info.can_manage;
                         if ui.add_enabled(can_edit, ghost_button("Изменить правило")).clicked() {
                             self.open_editor_for_rule(rule.id);
                         }
@@ -2789,7 +2767,7 @@ impl FileGuardApp {
                 page_header(ui, "Правила доступа", "Режимы доступа, операции и списки приложений для защищённых объектов");
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if ui.add_enabled(self.elevated && snap.connected, accent_button("+ Добавить правило")).clicked() {
+                if ui.add_enabled(snap.connected && snap.info.can_manage, accent_button("+ Добавить правило")).clicked() {
                     self.open_editor_new(None);
                 }
             });
@@ -2831,7 +2809,7 @@ impl FileGuardApp {
                 ui.horizontal(|ui| {
                     let mut enabled = rule.enabled;
                     if ui
-                        .add_enabled(self.elevated && snap.connected, egui::Checkbox::without_text(&mut enabled))
+                        .add_enabled(snap.connected && snap.info.can_manage, egui::Checkbox::without_text(&mut enabled))
                         .on_hover_text("Включить / отключить правило")
                         .changed()
                     {
@@ -2845,7 +2823,7 @@ impl FileGuardApp {
                     }
                     badge(ui, &format!("ID {}", rule.id), MUTED, Color32::from_rgb(38, 48, 66));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can = self.elevated && snap.connected;
+                        let can = snap.connected && snap.info.can_manage;
                         if ui.add_enabled(can, danger_button("Удалить")).clicked() {
                             self.delete_confirm = Some(rule.clone());
                         }
@@ -3353,7 +3331,7 @@ impl FileGuardApp {
         let snap = self.snap.clone();
         page_header(ui, "Настройки", "Параметры защиты, срок хранения журнала и сведения о службе");
 
-        let can = self.elevated && snap.connected;
+        let can = snap.connected && snap.info.can_manage;
 
         ui.columns(2, |cols| {
             card(&mut cols[0], |ui| {
@@ -3428,8 +3406,69 @@ impl FileGuardApp {
                 kv_row(ui, "Потеряно событий", &snap.overview.driver.dropped_events.to_string());
                 kv_row(ui, "Счётчик заблокировано", &fmt_num(snap.overview.driver.total_blocked as i64));
                 kv_row(ui, "Счётчик разрешено", &fmt_num(snap.overview.driver.total_allowed as i64));
+                kv_row(
+                    ui,
+                    "Автозагрузка",
+                    if !snap.connected {
+                        "—"
+                    } else if snap.info.autostart {
+                        "включена (при входе в систему)"
+                    } else {
+                        "не зарегистрирована"
+                    },
+                );
+                kv_row(
+                    ui,
+                    "Самозащита службы",
+                    if !snap.connected {
+                        "—"
+                    } else if snap.info.self_protected {
+                        "активна"
+                    } else {
+                        "не активна"
+                    },
+                );
+                kv_row(
+                    ui,
+                    "Права клиента",
+                    if !snap.connected {
+                        "—"
+                    } else if snap.info.can_manage {
+                        "управление разрешено"
+                    } else {
+                        "только просмотр и ответы на запросы"
+                    },
+                );
             });
+            if snap.connected && !snap.info.autostart_command.is_empty() {
+                ui.label(
+                    RichText::new(format!("Команда автозагрузки: {}", snap.info.autostart_command))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
             ui.add_space(8.0);
+            if snap.connected {
+                if !snap.info.autostart {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, AMBER);
+                        ui.label(
+                            RichText::new("Автозагрузка клиента не зарегистрирована: при входе в систему FileGuard не запустится автоматически")
+                                .size(12.5)
+                                .color(AMBER),
+                        );
+                    });
+                } else if snap.info.self_protected && snap.info.can_manage {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, GREEN);
+                        ui.label(
+                            RichText::new("Служба защищена от остановки и отключения, автозагрузка активна")
+                                .size(12.5)
+                                .color(GREEN),
+                        );
+                    });
+                }
+            }
             ui.horizontal(|ui| {
                 status_dot(ui, GREEN);
                 ui.label(RichText::new("Хранилище защищено (SYSTEM, Администраторы)").size(12.5).color(GREEN));
@@ -3513,7 +3552,7 @@ impl FileGuardApp {
         let rule = rules.iter().find(|r| r.id == ev.rule_id);
         let mode = rule.map(|r| r.mode);
         let (allow_ok, deny_ok, allow_tip, deny_tip) =
-            notif_button_flags(self.elevated, self.snap.connected, &ev.process, mode, true);
+            notif_button_flags(self.can_manage(), self.snap.connected, &ev.process, mode, true);
         let mut action: Option<NotifAction> = None;
         Frame::NONE
             .fill(Color32::from_rgb(25, 33, 48))
@@ -3749,20 +3788,20 @@ impl FileGuardApp {
         let has_leaving = self.notifs.iter().any(|n| n.leaving.is_some());
 
         // 6. Publish the stack to the deferred viewport only when it changed.
-        let (elevated, connected) = (self.elevated, self.snap.connected);
+        let (can_manage, connected) = (self.can_manage(), self.snap.connected);
         let published_changed = {
             let mut v = self.notif_view.lock().unwrap_or_else(|e| e.into_inner());
             let sh = &mut v.shared;
             let changed = sh.cards != visible_cards
                 || sh.waiting != waiting
                 || (sh.total_h - total_h).abs() > 0.01
-                || sh.elevated != elevated
+                || sh.can_manage != can_manage
                 || sh.connected != connected;
             if changed {
                 sh.cards = visible_cards;
                 sh.waiting = waiting;
                 sh.total_h = total_h;
-                sh.elevated = elevated;
+                sh.can_manage = can_manage;
                 sh.connected = connected;
             }
             changed
@@ -3811,7 +3850,7 @@ impl FileGuardApp {
             let NotifView { shared, icons, actions, toggles } = &mut *view;
             let total_h = shared.total_h;
             let waiting = shared.waiting;
-            let elevated = shared.elevated;
+            let can_manage = shared.can_manage;
             let connected = shared.connected;
             let cards = &mut shared.cards;
             let now_cb = Instant::now();
@@ -3853,7 +3892,7 @@ impl FileGuardApp {
                                     ui.multiply_opacity((1.0 - p).clamp(0.0, 1.0));
                                     let mut dummy = Vec::new();
                                     let _ = draw_notification_card(
-                                        ui, card, 0, false, false, elevated, connected, icons, &mut dummy,
+                                        ui, card, 0, false, false, can_manage, connected, icons, &mut dummy,
                                     );
                                 });
                             } else {
@@ -3865,7 +3904,7 @@ impl FileGuardApp {
                                         waiting,
                                         i == 0,
                                         true,
-                                        elevated,
+                                        can_manage,
                                         connected,
                                         icons,
                                         &mut card_toggles,
@@ -3984,7 +4023,7 @@ impl FileGuardApp {
         let Some(mut ed) = self.editor.take() else {
             return;
         };
-        let can_save = self.elevated && self.snap.connected && ed.pending_op.is_none();
+        let can_save = self.can_manage() && ed.pending_op.is_none();
         let is_new = matches!(ed.kind, EditorKind::New);
         let mut save = false;
         let mut cancel = false;
@@ -4232,7 +4271,7 @@ impl FileGuardApp {
                     if ui.add(ghost_button("Отмена")).clicked() {
                         cancel = true;
                     }
-                    if !self.elevated {
+                    if !self.can_manage() {
                         ui.label(RichText::new("Требуются права администратора").size(12.0).color(AMBER));
                     } else if ed.pending_op.is_some() {
                         ui.label(RichText::new("Сохранение...").size(12.0).color(MUTED));
@@ -4276,6 +4315,7 @@ impl FileGuardApp {
         let Some(rule) = self.delete_confirm.clone() else {
             return;
         };
+        let can_delete = self.can_manage();
         let mut confirm = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("fg_delete_confirm"))
@@ -4305,7 +4345,7 @@ impl FileGuardApp {
                 );
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.add(danger_button("Удалить правило")).clicked() {
+                    if ui.add_enabled(can_delete, danger_button("Удалить правило")).clicked() {
                         confirm = true;
                     }
                     if ui.add(ghost_button("Отмена")).clicked() {
@@ -4316,7 +4356,7 @@ impl FileGuardApp {
         if modal.should_close() {
             cancel = true;
         }
-        if confirm {
+        if confirm && can_delete {
             let op = self.begin_op("Правило защиты удалено");
             self.send(Command::DeleteRule { op, id: rule.id });
             self.delete_confirm = None;
@@ -4541,6 +4581,22 @@ fn app_icon() -> std::sync::Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    let autostart = is_autostart_launch(&std::env::args().skip(1).collect::<Vec<_>>());
+
+    // Single instance: acquire the session-local mutex before eframe creates
+    // any window. The handle is intentionally kept alive until the process
+    // exits; the OS releases it on exit or crash.
+    let Some(_instance_mutex) = acquire_single_instance() else {
+        if !autostart {
+            // A normal second launch asks the running instance to show its
+            // main window instead of starting another process.
+            let _ = tray::activate_existing();
+        }
+        // An autostart launch must stay silent when the GUI already runs: no
+        // window, no focus stealing at logon.
+        return Ok(());
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FileGuard — защита файлов")
@@ -4548,6 +4604,12 @@ fn main() -> eframe::Result {
             .with_icon(app_icon())
             .with_inner_size([1180.0, 600.0])
             .with_min_inner_size([960.0, 540.0])
+            // The HKLM Run autostart entry passes `--autostart`: the GUI
+            // starts hidden in the notification area and is restored from the
+            // tray icon (or by a later normal launch). `with_visible(false)`
+            // is honoured by the vendored eframe patch (`vendor/eframe`),
+            // which keeps the window hidden after the first painted frame.
+            .with_visible(!autostart)
             // Own client-side title bar and window buttons (see `title_bar`).
             .with_decorations(false)
             .with_resizable(true),
@@ -4642,5 +4704,69 @@ mod tray_tests {
         assert_eq!(events.len(), 8);
         assert!(events[7].contains("file7.txt"));
         assert!(!events.iter().any(|e| e.contains("file8.txt")));
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn autostart_flag_is_detected() {
+        assert!(is_autostart_launch(&args(&["--autostart"])));
+        assert!(is_autostart_launch(&args(&["--AUTOSTART"])));
+        assert!(is_autostart_launch(&args(&["--foo", "--autostart", "bar"])));
+        assert!(!is_autostart_launch(&args(&[])));
+        assert!(!is_autostart_launch(&args(&["--autostart=1"])));
+        assert!(!is_autostart_launch(&args(&["--other"])));
+    }
+
+    #[test]
+    fn notification_actions_follow_service_capability() {
+        // Read-only connected client: ask-user prompts stay usable, plain
+        // denials are disabled with an administrator hint.
+        let (allow, deny, allow_tip, deny_tip) =
+            notif_button_flags(false, true, "cmd.exe", Some(FG_MODE_ASK), true);
+        assert!(allow);
+        assert!(!deny);
+        assert!(allow_tip.is_empty());
+        assert!(deny_tip.contains("администратора"));
+
+        let (allow, deny, allow_tip, deny_tip) =
+            notif_button_flags(false, true, "cmd.exe", Some(FG_MODE_ALLOW_LISTED), false);
+        assert!(!allow);
+        assert!(!deny);
+        assert!(allow_tip.contains("администратора"));
+        assert!(!allow_tip.contains("запустите"));
+        assert!(deny_tip.contains("администратора"));
+
+        // Service granted management (even to a non-elevated admin client):
+        // allow and blacklist work directly.
+        for mode in [FG_MODE_ALLOW_LISTED, FG_MODE_DENY_LISTED, FG_MODE_TRUSTED_ONLY] {
+            let (allow, deny, allow_tip, deny_tip) =
+                notif_button_flags(true, true, "cmd.exe", Some(mode), false);
+            assert!(allow, "mode={mode}");
+            assert!(deny, "mode={mode}");
+            assert!(allow_tip.is_empty());
+            assert!(deny_tip.is_empty());
+        }
+        let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_ASK), true);
+        assert!(allow);
+        assert!(deny);
+
+        // Disconnected or unknown rule disables both actions.
+        let (allow, deny, _, _) = notif_button_flags(true, false, "cmd.exe", Some(FG_MODE_ASK), true);
+        assert!(!allow);
+        assert!(!deny);
+        let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", None, true);
+        assert!(!allow);
+        assert!(!deny);
+        let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_DENY_ALL), false);
+        assert!(!allow);
+        assert!(!deny);
     }
 }

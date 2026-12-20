@@ -399,8 +399,6 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.38.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a824764eaf4d7d9752c4642a54c105f0cbe35068823520b0120604b1b15f03fe"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -610,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "fileguard-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fileguard-protocol",
  "serde",
@@ -618,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "fileguard-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -633,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "fileguard-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "windows-sys 0.101.0",
@@ -641,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "fileguard-service"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "fileguard-core",

@@ -7,15 +7,21 @@
 ; The installer must run elevated (PrivilegesRequired=admin). It:
 ;   1. stops a console-mode instance and a previous service,
 ;   2. installs the MiniFilter driver + test signing certificate,
-;   3. registers the FileGuardService Windows service (LocalSystem, auto),
-;   4. copies the GUI and creates shortcuts.
+;   3. registers the FileGuardService Windows service (LocalSystem, auto,
+;      with service self-protection applied by install-service.ps1),
+;   4. copies the GUI and creates shortcuts,
+;   5. registers GUI autostart in the 64-bit HKLM Run key
+;      (`fileguard-gui.exe --autostart`: starts hidden in the notification
+;      area at logon).
 ; Each install step is checked and aborts setup on a non-zero exit code.
+; The service is the authority for client permissions (`can_manage`); the GUI
+; is a pure client and never relaunches itself elevated.
 
 #define AppName "FileGuard"
 ; build-installer.ps1 передаёт актуальную версию из Cargo.toml через /DAppVersion=...
 ; Значение ниже — запасное для ручного запуска ISCC.exe (tools\bump-version.ps1 обновляет и его).
 #ifndef AppVersion
-#define AppVersion "0.3.0"
+#define AppVersion "0.4.0"
 #endif
 #define AppPublisher "FileGuard"
 #define ServiceName "FileGuardService"
@@ -68,12 +74,17 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\bin\fileguard-gui.exe"; Tasks
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
+[Registry]
+; GUI autostart for every user of this machine (64-bit view). The switch
+; makes the GUI start hidden in the notification area; a second launch while
+; it already runs only brings the existing main window to the foreground.
+Root: HKLM64; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "FileGuard"; ValueData: """{app}\bin\fileguard-gui.exe"" --autostart"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\bin\fileguard-gui.exe"; Description: "Запустить FileGuard"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM fileguard-gui.exe"; Flags: runhidden waituntilterminated; RunOnceId: "CloseGui"
-Filename: "{sys}\sc.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden; RunOnceId: "StopService"
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\driver\install-service.ps1"" -Action uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UnregService"
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\driver\install-driver.ps1"" -Uninstall -CertPath ""{app}\driver\FileGuardFilter.cer"" -RemoveCert"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveDriver"
 

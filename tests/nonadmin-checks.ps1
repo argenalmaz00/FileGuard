@@ -8,6 +8,10 @@
 #     "ask user" reply: only active pending confirmations of an ask-mode
 #     rule can be answered (the GUI allows that for ordinary users),
 #   * cannot stop the driver, unload it, stop the service or kill it,
+#   * cannot pause/reconfigure/delete/change the DACL of the service or
+#     driver (hardened DACL, SCM accepts shutdown only),
+#   * sees service-reported permissions (can_manage=false), autostart and
+#     self-protection status,
 #   * cannot read or modify the service database, log or data directory ACL.
 #
 # Usage (from a regular, non-elevated console):
@@ -36,6 +40,9 @@ $exitCode = 0
 try {
     if (Test-IsElevated) {
         Add-Result 'скрипт запущен без прав администратора' $false 'запустите из обычной (неповышенной) консоли'
+        # Do not continue: the protection probes below (sc delete/sdset) would
+        # run with elevated rights and could briefly reset the hardened DACLs.
+        throw 'Скрипт запущен с повышенными правами: проверки защиты прерваны, запустите из обычной консоли.'
     } else {
         Add-Result 'скрипт запущен без прав администратора' $true ("user=" + [Security.Principal.WindowsIdentity]::GetCurrent().Name)
     }
@@ -48,14 +55,17 @@ try {
     Assert-True 'get_overview: доступен' ($ov.driver.connected -eq $true -and $ov.total_rules -ge 0) ("connected=$($ov.driver.connected) rules=$($ov.total_rules)")
     $info = Invoke-Fg -Method 'get_service_info'
     Assert-True 'get_service_info: доступен' ($info.version -and $info.db_path) ("db=$($info.db_path)")
+    Assert-True 'get_service_info: клиент не имеет прав управления' ($info.can_manage -eq $false -and $info.trusted_client -eq $false) ("can_manage=$($info.can_manage) elevated=$($info.elevated) trusted=$($info.trusted_client)")
     $rulesResp = Invoke-FgRpc -Method 'list_rules'
     Assert-True 'list_rules: доступен' ($rulesResp.ok -eq $true)
     $events = Invoke-Fg -Method 'list_events' -Params @{ limit = 5 }
     Assert-True 'list_events: доступен' ($null -ne $events.events -and $events.total -ge 0) ("total=$($events.total)")
     $stats = Invoke-Fg -Method 'get_stats' -Params @{}
     Assert-True 'get_stats: доступен' ($stats.total -eq ($stats.allowed + $stats.blocked)) ("total=$($stats.total)")
-    $audit = Invoke-Fg -Method 'list_audit' -Params @{ limit = 5 }
-    Assert-True 'list_audit: доступен' ($null -ne $audit)
+    # list_audit returns a JSON array: an empty array unrolls to $null through
+    # PowerShell's pipeline, so assert on the RPC envelope instead of the value.
+    $auditResp = Invoke-FgRpc -Method 'list_audit' -Params @{ limit = 5 }
+    Assert-True 'list_audit: доступен' (($auditResp.ok -eq $true) -and (@($auditResp.PSObject.Properties.Name) -contains 'result'))
     $settings = Invoke-Fg -Method 'get_settings'
     Assert-True 'get_settings: доступен' ($null -ne $settings.retention_days)
     $pendResp = Invoke-FgRpc -Method 'get_pending_confirmations'
@@ -105,8 +115,17 @@ try {
     Assert-True 'sc stop FileGuardFilter: отказ (код 5)' ($stopCode -ne 0) ("exit=$stopCode")
     Assert-True 'fltmc unload FileGuardFilter: отказ' ($unloadCode -ne 0) ("exit=$unloadCode")
     Assert-True 'sc delete FileGuardFilter: отказ' ($deleteCode -ne 0) ("exit=$deleteCode")
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        & sc.exe config FileGuardFilter start= disabled 2>&1 | Out-Null
+        $drvConfigCode = $LASTEXITCODE
+        & sc.exe sdset FileGuardFilter 'D:(A;;GA;;;SY)(A;;GA;;;BA)' 2>&1 | Out-Null
+        $drvSdsetCode = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $old }
+    Assert-True 'sc config FileGuardFilter start= disabled: отказ' ($drvConfigCode -ne 0) ("exit=$drvConfigCode")
+    Assert-True 'sc sdset FileGuardFilter: отказ' ($drvSdsetCode -ne 0) ("exit=$drvSdsetCode")
     $drv = Get-Service FileGuardFilter -ErrorAction SilentlyContinue
-    Assert-True 'драйвер FileGuardFilter продолжает работать' ($drv -and $drv.Status -eq 'Running') ("status=$($drv.Status)")
+    Assert-True 'драйвер FileGuardFilter продолжает работать' ($drv -and $drv.Status -eq 'Running' -and $drv.StartType -eq 'System') ("status=$($drv.Status) start=$($drv.StartType)")
 
     $svcProc = Get-Process fileguard-service -ErrorAction SilentlyContinue | Select-Object -First 1
     Assert-True 'процесс службы fileguard-service запущен' ($null -ne $svcProc) ("pid=$($svcProc.Id)")
@@ -128,8 +147,31 @@ try {
     $installed = Get-Service FileGuardService -ErrorAction SilentlyContinue
     if ($installed) {
         Assert-True 'sc stop FileGuardService: отказ' ($svcStopCode -ne 0 -and (Get-Service FileGuardService).Status -eq 'Running') ("exit=$svcStopCode status=$((Get-Service FileGuardService).Status)")
+        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            & sc.exe pause FileGuardService 2>&1 | Out-Null
+            $svcPauseCode = $LASTEXITCODE
+            & sc.exe config FileGuardService start= disabled 2>&1 | Out-Null
+            $svcConfigCode = $LASTEXITCODE
+            & sc.exe delete FileGuardService 2>&1 | Out-Null
+            $svcDeleteCode = $LASTEXITCODE
+            & sc.exe sdset FileGuardService 'D:(A;;GA;;;SY)(A;;GA;;;BA)' 2>&1 | Out-Null
+            $svcSdsetCode = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $old }
+        $svcAfter = Get-Service FileGuardService -ErrorAction SilentlyContinue
+        Assert-True 'sc pause FileGuardService: отказ' ($svcPauseCode -ne 0) ("exit=$svcPauseCode")
+        Assert-True 'sc config FileGuardService start= disabled: отказ, автозапуск сохранён' ($svcConfigCode -ne 0 -and $svcAfter -and $svcAfter.StartType -eq 'Automatic') ("exit=$svcConfigCode start=$($svcAfter.StartType)")
+        Assert-True 'sc delete FileGuardService: отказ, служба не удалена' ($svcDeleteCode -ne 0 -and $null -ne $svcAfter -and $svcAfter.Status -eq 'Running') ("exit=$svcDeleteCode status=$($svcAfter.Status)")
+        Assert-True 'sc sdset FileGuardService: отказ' ($svcSdsetCode -ne 0) ("exit=$svcSdsetCode")
+        $infoInstalled = Invoke-Fg -Method 'get_service_info'
+        Assert-True 'автозагрузка GUI зарегистрирована в HKLM Run' ($infoInstalled.autostart -eq $true -and $infoInstalled.autostart_command -match 'fileguard-gui\.exe" --autostart$') ("autostart=$($infoInstalled.autostart) cmd=$($infoInstalled.autostart_command)")
+        try {
+            $runValue = (Get-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'FileGuard' -ErrorAction Stop).FileGuard
+        } catch { $runValue = '' }
+        Assert-True 'запись HKLM Run\FileGuard совпадает с ожидаемой командой' ($runValue -and $runValue -eq $infoInstalled.autostart_command) ("run=$runValue")
+        Assert-True 'самозащита службы активна' ($infoInstalled.self_protected -eq $true) ("self_protected=$($infoInstalled.self_protected)")
     } else {
-        Write-Line '[SKIP] служба FileGuardService ещё не установлена (консольный запуск) — проверка sc stop пропущена'
+        Write-Line '[SKIP] служба FileGuardService ещё не установлена (консольный запуск) — проверки sc stop/config/delete/pause/sdset, автозагрузки и самозащиты пропущены'
     }
     $ov3 = Invoke-Fg -Method 'get_overview'
     Assert-True 'защита работает после попыток остановки' ($ov3.driver.connected -eq $true -and $ov3.driver.enabled -eq $true)

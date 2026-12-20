@@ -25,6 +25,10 @@ cargo test -p fileguard-protocol -p fileguard-core
 
 Бинарники: `target\debug\fileguard-service.exe`, `target\debug\fileguard-gui.exe` (или `target\release\...`).
 
+### Vendored eframe patch
+
+`Cargo.toml` подключает локальную копию `eframe 0.38.1` из `vendor\eframe` через `[patch.crates-io]`. Патч минимальный: `EpiIntegration::post_rendering` получает флаг `make_visible`, и в `glow_integration.rs` / `wgpu_integration.rs` окно принудительно показывается после первого отрисованного кадра только если `ViewportBuilder.visible != Some(false)`. Сам eframe перед созданием окна всегда добавляет `with_visible(false)` (защита от белой вспышки), поэтому патч дополнительно запоминает исходный запрос приложения и возвращает его в сохранённый `ViewportBuilder`: обычный запуск показывает окно после первого кадра, а `--autostart` остаётся скрытым. Без этого upstream eframe игнорирует `with_visible(false)` и окно на мгновение появляется на экране при скрытом запуске `--autostart` (мигание при входе в систему). При обновлении eframe копию `vendor\eframe` нужно заменить исходниками новой версии и повторить патч (места помечены комментарием `FileGuard local patch`).
+
 ### Значок приложения и ресурсы GUI
 
 Исходный логотип — `Центральная эмблема FileGuard на прозрачном фоне.png` в корне репозитория. Он не используется сборкой напрямую: скрипт `tools\make_icon.py` (Python 3 + Pillow) обрезает прозрачные поля, центрирует эмблему на квадратном холсте с полем 5 % и записывает `crates\fileguard-gui\assets\fileguard.ico` (кадры 16, 20, 24, 32, 40, 48, 64, 128, 256 px, 32-бит BMP) и `crates\fileguard-gui\assets\icon_64.rgba` (64×64 RGBA без премультипликации для egui):
@@ -57,23 +61,26 @@ installer\install-service.ps1 -Action install -ServiceExe target\debug\fileguard
 
 Внимание: одновременно может работать только один экземпляр службы (порт драйвера принимает одного клиента).
 
-3. Запустить GUI:
+3. Запустить GUI (обычный запуск открывает главное окно; `--autostart` — скрытый запуск в трей, как при входе в систему):
 
 ```powershell
 Start-Process target\debug\fileguard-gui.exe
+Start-Process target\debug\fileguard-gui.exe -ArgumentList '--autostart'
 ```
+
+Повторный запуск не создаёт второй экземпляр: обычный — показывает окно уже работающего GUI, `--autostart` — молча завершается.
 
 ## Обновление уже загруженного драйвера
 
+Установленная служба защищает себя и драйвер (см. `docs\SECURITY.md`), поэтому ручные `sc stop`/`sc delete`/`fltmc unload` в обычном режиме отклоняются. Скрипты установки включают режим обслуживания (маркер `maintenance.flag`), сбрасывают DACL через `sc sdset` и снова применяют защиту перед запуском:
+
 ```powershell
 # от имени администратора
-installer\install-service.ps1 -Action prepare        # остановить консольную службу и FileGuardService
-fltmc unload FileGuardFilter                         # или: sc stop FileGuardFilter
-Copy-Item driver\FileGuardFilter\build\Debug\FileGuardFilter.sys C:\Windows\System32\drivers\ -Force
-sc start FileGuardFilter
+installer\install-service.ps1 -Action prepare        # пауза сторожа, удаление и завершение FileGuardService
+installer\install-driver.ps1 -SysPath driver\FileGuardFilter\build\Debug\FileGuardFilter.sys -Startup demand
 ```
 
-Затем заново запустить службу (`--console` или `install-service.ps1 -Action install`).
+Затем заново запустите службу (`--console` или `install-service.ps1 -Action install -ServiceExe ...`). Маркер обслуживания удалит служба при следующем запуске под SCM; в консольном режиме самозащита не применяется.
 
 ## Тесты
 
@@ -95,7 +102,7 @@ powershell -ExecutionPolicy Bypass -File tests\scenarios\demo-gui.ps1
 powershell -ExecutionPolicy Bypass -File tests\scenarios\demo-cleanup.ps1
 ```
 
-Подготовка фикстур: `tests\setup-fixture.ps1` (каталог `C:\FGTest`), `tests\setup-vhd.ps1` (виртуальный диск `E:`). Результаты основных тестов сохраняются в `tests\last-run.log`, `tests\last-run.json`, `tests\last-run.summary.txt` (полный набор — 238 проверок), проверок без администратора — в `tests\nonadmin-last-run.*` (38 проверок). Юнит-тесты GUI: `cargo test -p fileguard-gui` (включая проверку встроенного звукового WAV).
+Подготовка фикстур: `tests\setup-fixture.ps1` (каталог `C:\FGTest`), `tests\setup-vhd.ps1` (виртуальный диск `E:`). Результаты основных тестов сохраняются в `tests\last-run.log`, `tests\last-run.json`, `tests\last-run.summary.txt` (полный набор — 238 проверок), проверок без администратора — в `tests\nonadmin-last-run.*` (48 проверок при установленной службе). Юнит-тесты: `cargo test --workspace` — 49 тестов (ядро 11, ABI 8, служба 6, GUI 24, включая проверку встроенного звукового WAV, логики уведомлений, разбора `--autostart` и сообщения активации трея).
 
 Особенности PowerShell 5.1: скрипты с кириллицей должны быть в UTF-8 **с BOM** (в том числе `installer\install-service.ps1`, который выполняется установщиком); вывод нативных утилит с перенаправлением stderr требует `$ErrorActionPreference = 'Continue'` или `cmd /c ... 2>nul`.
 
@@ -105,18 +112,19 @@ powershell -ExecutionPolicy Bypass -File tests\scenarios\demo-cleanup.ps1
 powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1
 ```
 
-Скрипт собирает release-бинарники, копирует их вместе с драйвером, сертификатом и скриптами установки в `installer\payload\`, проверяет, что `.sys` подписан прилагаемым `.cer`, и запускает `ISCC.exe`. Версия приложения читается из `Cargo.toml` (`[workspace.package] version`) и передаётся установщику как `/DAppVersion=<версия>`. Результат — `installer\output\FileGuard-Setup-<версия>.exe`. Звуковой сигнал (`crates\fileguard-gui\assets\alert.wav`) и значок (`crates\fileguard-gui\assets\fileguard.ico`, ресурс id 1) встраиваются в `fileguard-gui.exe` (первый — через `include_bytes!`, второй — через `rc.exe`/линкер), поэтому в payload отдельными файлами не входят; GUI имеет манифест `asInvoker` (повышение прав — только по кнопке «Запустить от имени администратора»). Для значка установщика `fileguard.ico` дополнительно копируется в `installer\payload\fileguard.ico`: `FileGuard.iss` задаёт `SetupIconFile=payload\fileguard.ico` (значок установщика) и `UninstallDisplayIcon={app}\bin\fileguard-gui.exe` (значок деинсталлятора и «Приложения и возможности»); ярлыки «Пуск» и рабочего стола указывают на exe и получают его встроенный значок.
+Скрипт собирает release-бинарники, копирует их вместе с драйвером, сертификатом и скриптами установки в `installer\payload\`, проверяет, что `.sys` подписан прилагаемым `.cer`, и запускает `ISCC.exe`. Версия приложения читается из `Cargo.toml` (`[workspace.package] version`) и передаётся установщику как `/DAppVersion=<версия>`. Результат — `installer\output\FileGuard-Setup-<версия>.exe`. Звуковой сигнал (`crates\fileguard-gui\assets\alert.wav`) и значок (`crates\fileguard-gui\assets\fileguard.ico`, ресурс id 1) встраиваются в `fileguard-gui.exe` (первый — через `include_bytes!`, второй — через `rc.exe`/линкер), поэтому в payload отдельными файлами не входят; GUI имеет манифест `asInvoker` и работает как чистый клиент службы (не перезапускает себя с повышением прав). Для значка установщика `fileguard.ico` дополнительно копируется в `installer\payload\fileguard.ico`: `FileGuard.iss` задаёт `SetupIconFile=payload\fileguard.ico` (значок установщика) и `UninstallDisplayIcon={app}\bin\fileguard-gui.exe` (значок деинсталлятора и «Приложения и возможности»); ярлыки «Пуск» и рабочего стола указывают на exe и получают его встроенный значок.
 
 Установка (требует прав администратора): запуск `FileGuard-Setup-<версия>.exe` (или `FileGuard-Setup-<версия>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`). Установщик:
 
-1. останавливает консольный экземпляр службы и предыдущую `FileGuardService`;
-2. устанавливает драйвер `FileGuardFilter` (тип запуска `system`), добавляет сертификат в `TrustedPublisher` и `Root`;
-3. регистрирует и запускает службу `FileGuardService` (`LocalSystem`, автозапуск), создаёт `C:\ProgramData\FileGuard` с защищённым ACL;
-4. копирует GUI в `C:\Program Files\FileGuard\bin`, создаёт ярлыки.
+1. останавливает GUI, включает режим обслуживания (`maintenance.flag`), сбрасывает DACL и удаляет/завершает консольный экземпляр службы и предыдущую `FileGuardService`;
+2. устанавливает драйвер `FileGuardFilter` (тип запуска `system`, ужесточённый DACL до запуска), добавляет сертификат в `TrustedPublisher` и `Root`;
+3. регистрирует и запускает службу `FileGuardService` (`LocalSystem`, автозапуск `auto`, `failure actions` + `failureflag`, ужесточённый DACL до запуска), создаёт `C:\ProgramData\FileGuard` с защищённым ACL; служба при старте снимает маркер обслуживания и включает самозащиту;
+4. копирует GUI в `C:\Program Files\FileGuard\bin`, создаёт ярлыки;
+5. регистрирует автозагрузку GUI в 64-битном `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` (значение `FileGuard` = `"<app>\bin\fileguard-gui.exe" --autostart`, флаг `uninsdeletevalue`).
 
-Шаги [Code] установщика (`RunPs`) запускают PowerShell через `ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe')`; ошибка любого шага прерывает установку (в тихом режиме — записью в `/LOG=<файл>`). Проверка после установки: служба `FileGuardService` в состоянии `RUNNING` (`sc query FileGuardService`), драйвер `FileGuardFilter` — `RUNNING`, RPC `get_overview` возвращает `driver.connected=true`, `driver.abi_version=4`, блокировка и точечные исключения работают.
+Шаги [Code] установщика (`RunPs`) запускают PowerShell через `ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe')`; ошибка любого шага прерывает установку (в тихом режиме — записью в `/LOG=<файл>`). Проверка после установки: служба `FileGuardService` в состоянии `RUNNING` (`sc query FileGuardService`), драйвер `FileGuardFilter` — `RUNNING`, `get_service_info` возвращает `self_protected=true`, `autostart=true` и ожидаемую `autostart_command`, RPC `get_overview` возвращает `driver.connected=true`, `driver.abi_version=4`, блокировка и точечные исключения работают.
 
-Удаление: «Параметры → Приложения» или `unins000.exe` в каталоге установки (можно тихо: `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) — останавливает и удаляет службу и драйвер, удаляет сертификат и `C:\ProgramData\FileGuard`.
+Удаление: «Параметры → Приложения» или `unins000.exe` в каталоге установки (можно тихо: `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) — завершает GUI, удаляет значение автозагрузки, переводит службу в режим обслуживания (маркер, сброс DACL через `sc sdset`, удаление и завершение процесса — служба не принимает `STOP`), снимает драйвер и сертификат, удаляет `C:\ProgramData\FileGuard`.
 
 ## Версионирование
 
@@ -144,4 +152,6 @@ powershell -ExecutionPolicy Bypass -File tools\bump-version.ps1 -Bump major   # 
 
 - `C:\ProgramData\FileGuard\fileguard.db` — база SQLite (WAL), таблицы `rules`, `rule_paths`, `rule_processes`, `rule_deny_processes`, `rule_exceptions`, `events`, `audit_log`, `meta`.
 - `C:\ProgramData\FileGuard\fileguard-service.log` — журнал службы.
+- `C:\ProgramData\FileGuard\maintenance.flag` — временный маркер режима обслуживания (создаётся скриптами установки на время обновления/удаления и удаляется службой при старте под SCM).
 - Доступ к каталогу и файлам — только SYSTEM и Administrators.
+- Автозагрузка GUI: `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, значение `FileGuard` (64-битное представление) = `"C:\Program Files\FileGuard\bin\fileguard-gui.exe" --autostart`.

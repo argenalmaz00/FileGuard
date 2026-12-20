@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 authors = ["FileGuard Team"]
@@ -24,3 +24,10 @@ opt-level = 2
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# Local patch: vendor/eframe/src/native/epi_integration.rs makes
+# `post_rendering` honour `ViewportBuilder::with_visible(false)` so the
+# `--autostart` launch stays hidden in the tray without a window flash at
+# logon. See docs/BUILD.md ("Vendored eframe patch").
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }

@@ -24,5 +24,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_SystemServices",
+    "Win32_System_Services",
+    "Win32_System_Registry",
 ] }
 rusqlite = { version = "0.44", features = ["bundled"] }
