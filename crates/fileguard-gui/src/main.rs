@@ -6,9 +6,10 @@
 //!
 //! The GUI is a client of the service: whether the user may change rules and
 //! settings is decided by the service (`ServiceInfo::can_manage`); the client
-//! only renders that state. The separate settings window is launched from the
-//! main window with the Windows UAC shield (`runas`, switch `--settings`), so
-//! it always runs with administrator rights.
+//! only renders that state. The separate settings window (`--settings`) and
+//! the separate rule-editor window (`--rule-editor`) are launched from the
+//! main window with the Windows UAC shield (`runas`), so they always run with
+//! administrator rights.
 
 mod ipc;
 mod sound;
@@ -101,9 +102,154 @@ fn is_settings_launch(args: &[String]) -> bool {
     args.iter().any(|a| a.eq_ignore_ascii_case("--settings"))
 }
 
-/// Launches the separate settings window with administrator rights (UAC).
+/// How the current process was launched. The main window owns the tray icon
+/// and notifications; the settings and rule-editor windows are separate
+/// elevated native windows without a tray icon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WindowMode {
+    Main,
+    Settings,
+    RuleEditor,
+}
+
+/// Request passed on the command line to the separate elevated rule-editor
+/// window: either compose a new rule (optionally prefilled with one protected
+/// path and its kind `file`/`folder`/`disk`) or edit an existing rule by id.
+#[derive(Clone, Debug, PartialEq)]
+enum RuleEditorLaunch {
+    New { path: Option<(String, String)> },
+    Edit(u32),
+}
+
+/// Parses the `--rule-editor` launch switches. Returns `None` when the process
+/// was not started as the rule-editor window (e.g. plain launch, `--settings`
+/// or `--autostart`), or when `--edit` carries a missing/invalid identifier.
+fn parse_rule_editor_launch(args: &[String]) -> Option<RuleEditorLaunch> {
+    let mut rule_editor = false;
+    let mut edit_seen = false;
+    let mut edit_id: Option<u32> = None;
+    let mut path: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.eq_ignore_ascii_case("--rule-editor") {
+            rule_editor = true;
+        } else if a.eq_ignore_ascii_case("--new") {
+            // `--new` is the default when no sub-switch is given.
+        } else if a.eq_ignore_ascii_case("--edit") {
+            edit_seen = true;
+            edit_id = args.get(i + 1).and_then(|v| v.parse::<u32>().ok());
+            i += 1;
+        } else if a.eq_ignore_ascii_case("--path") {
+            if let Some(v) = args.get(i + 1) {
+                path = Some(v.clone());
+                i += 1;
+            }
+        } else if a.eq_ignore_ascii_case("--kind") {
+            if let Some(v) = args.get(i + 1) {
+                kind = Some(v.to_ascii_lowercase());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    if !rule_editor {
+        return None;
+    }
+    if edit_seen {
+        return edit_id.map(RuleEditorLaunch::Edit);
+    }
+    let path = path.map(|p| {
+        let k = match kind.as_deref() {
+            Some("file") => "file",
+            Some("disk") => "disk",
+            _ => "folder",
+        };
+        (p, k.to_string())
+    });
+    Some(RuleEditorLaunch::New { path })
+}
+
+fn is_rule_editor_launch(args: &[String]) -> bool {
+    parse_rule_editor_launch(args).is_some()
+}
+
+/// Quotes one argument following the standard Windows `CommandLineToArgvW`
+/// rules, so paths with spaces, quotes or trailing backslashes survive the
+/// trip through `ShellExecuteW` and `std::env::args`.
+fn quote_windows_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs_quotes = arg
+        .chars()
+        .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'));
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Logical arguments passed to the rule-editor process for `launch`.
+fn rule_editor_params(launch: &RuleEditorLaunch) -> Vec<String> {
+    let mut params = vec!["--rule-editor".to_string()];
+    match launch {
+        RuleEditorLaunch::New { path } => {
+            params.push("--new".to_string());
+            if let Some((path, kind)) = path {
+                params.push("--path".to_string());
+                params.push(path.clone());
+                params.push("--kind".to_string());
+                params.push(kind.clone());
+            }
+        }
+        RuleEditorLaunch::Edit(id) => {
+            params.push("--edit".to_string());
+            params.push(id.to_string());
+        }
+    }
+    params
+}
+
+/// One command-line string for `ShellExecuteW`, with every argument quoted.
+fn rule_editor_command_line(launch: &RuleEditorLaunch) -> String {
+    rule_editor_params(launch)
+        .iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Launches the current executable elevated (UAC `runas`) with `params`.
 /// Returns a user-facing error when elevation was cancelled or unavailable.
-fn launch_settings_elevated() -> Result<(), String> {
+fn launch_elevated_with_params(params: &str, window_name: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -116,10 +262,7 @@ fn launch_settings_elevated() -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
     let verb_w: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
-    let params_w: Vec<u16> = "--settings"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: all pointers are valid NUL-terminated UTF-16 strings that live
     // for the duration of the call; ShellExecuteW does not retain them.
     let r = unsafe {
@@ -137,10 +280,22 @@ fn launch_settings_elevated() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Окно настроек не открыто: запуск от имени администратора отменён или недоступен (код {})",
+            "{window_name} не открыто: запуск от имени администратора отменён или недоступен (код {})",
             r as isize
         ))
     }
+}
+
+/// Launches the separate settings window with administrator rights (UAC).
+/// Returns a user-facing error when elevation was cancelled or unavailable.
+fn launch_settings_elevated() -> Result<(), String> {
+    launch_elevated_with_params("--settings", "Окно настроек")
+}
+
+/// Launches the separate rule-editor window with administrator rights (UAC).
+fn launch_rule_editor_elevated(launch: &RuleEditorLaunch) -> Result<(), String> {
+    let params = rule_editor_command_line(launch);
+    launch_elevated_with_params(&params, "Окно правила защиты")
 }
 
 /// Acquires the session-local single-instance mutex. Returns `None` when
@@ -185,6 +340,10 @@ fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
 
 fn acquire_settings_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
     acquire_single_instance_named("Local\\FileGuardGuiSettingsInstance")
+}
+
+fn acquire_rule_editor_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    acquire_single_instance_named("Local\\FileGuardGuiRuleEditorInstance")
 }
 
 fn is_drive_root(p: &str) -> bool {
@@ -1350,6 +1509,55 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+/// Resolves a bare application name (e.g. `chrome.exe`) to a full executable
+/// path via the Windows search path so that [`draw_exe_icon`] can extract its
+/// icon. Values that already contain a path separator or drive prefix are
+/// returned unchanged; if Windows cannot find the program, the cleaned original
+/// string is returned and the icon falls back to a letter tile.
+fn resolve_process_icon_path(process: &str) -> String {
+    let trimmed = process.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    let has_drive = unquoted
+        .as_bytes()
+        .get(1)
+        .map(|c| *c == b':')
+        .unwrap_or(false);
+    if unquoted.is_empty() || unquoted.contains(['\\', '/']) || has_drive {
+        return unquoted.to_string();
+    }
+    let mut wide: Vec<u16> = unquoted.encode_utf16().collect();
+    wide.push(0);
+    let mut buf = vec![0u16; 32768];
+    let found = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SearchPathW(
+            std::ptr::null(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            buf.len() as u32,
+            buf.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if found > 0 && (found as usize) < buf.len() {
+        String::from_utf16_lossy(&buf[..found as usize])
+    } else {
+        unquoted.to_string()
+    }
+}
+
+/// Access-right label and badge colours (foreground, background) for the
+/// applications listed in a card's «Процессы» row, depending on the rule mode.
+fn process_access_right(mode: u32) -> (&'static str, Color32, Color32) {
+    match mode {
+        FG_MODE_DENY_LISTED => ("Доступ запрещён", RED, RED_DARK),
+        _ => ("Доступ разрешён", GREEN, GREEN_DARK),
+    }
+}
+
 /// Returns (and caches) the texture of the executable's real icon.
 fn exe_texture(
     icons: &mut HashMap<String, Option<egui::TextureHandle>>,
@@ -2069,8 +2277,16 @@ struct FileGuardApp {
     add_chooser: bool,
     editor: Option<RuleEditor>,
     delete_confirm: Option<Rule>,
-    /// True for the separate `--settings` process (no tray/notifications).
-    settings_only: bool,
+    /// Which window this process hosts (main, settings or rule editor).
+    window_mode: WindowMode,
+    /// Rule id still to be resolved from the first connected snapshot in the
+    /// separate rule-editor window (`--edit <ID>`).
+    rule_edit_id: Option<u32>,
+    /// Error shown in the rule-editor window when the rule was not found.
+    rule_edit_error: Option<String>,
+    /// Set once the rule-editor window must close (saved, cancelled, error
+    /// closed); the next `ui` pass sends `ViewportCommand::Close`.
+    close_window: bool,
     /// Active tab of the separate settings window.
     settings_tab: SettingsTab,
     // monitoring filters
@@ -2097,7 +2313,11 @@ struct FileGuardApp {
 }
 
 impl FileGuardApp {
-    fn new(cc: &eframe::CreationContext<'_>, settings_only: bool) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        window_mode: WindowMode,
+        rule_launch: Option<RuleEditorLaunch>,
+    ) -> Self {
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
         let (tx, rx) = ipc::spawn_worker(cc.egui_ctx.clone());
@@ -2112,12 +2332,24 @@ impl FileGuardApp {
                 })
                 .unwrap_or(0)
         };
-        // The settings window is elevated and transient: it must not add a
-        // second tray icon or pop up notification cards.
-        let tray = if settings_only {
-            None
-        } else {
+        // Only the main window owns the tray icon and notification cards; the
+        // elevated settings and rule-editor windows are plain native windows.
+        let tray = if window_mode == WindowMode::Main {
             tray::Tray::start(cc.egui_ctx.clone())
+        } else {
+            None
+        };
+        // A `--new` rule can be composed immediately; `--edit <ID>` waits for
+        // the first connected snapshot to resolve the rule by id.
+        let (editor, rule_edit_id) = if window_mode == WindowMode::RuleEditor {
+            match rule_launch.unwrap_or(RuleEditorLaunch::New { path: None }) {
+                RuleEditorLaunch::New { path } => {
+                    (Some(new_rule_editor(EditorKind::New, path)), None)
+                }
+                RuleEditorLaunch::Edit(id) => (None, Some(id)),
+            }
+        } else {
+            (None, None)
         };
         apply_dwm_corners(main_hwnd, false);
         Self {
@@ -2145,9 +2377,12 @@ impl FileGuardApp {
             op_success: HashMap::new(),
             action_msg: None,
             add_chooser: false,
-            editor: None,
+            editor,
             delete_confirm: None,
-            settings_only,
+            window_mode,
+            rule_edit_id,
+            rule_edit_error: None,
+            close_window: false,
             settings_tab: SettingsTab::Protection,
             ev_proc: String::new(),
             ev_user: String::new(),
@@ -2438,7 +2673,14 @@ impl FileGuardApp {
                 if ed.pending_op == Some(r.op) {
                     ed.pending_op = None;
                     if r.ok {
-                        close_editor = true;
+                        if self.window_mode == WindowMode::RuleEditor {
+                            // Saved from the separate rule-editor window: keep
+                            // the editor until `ui` closes the OS window so no
+                            // blank window lingers between the two passes.
+                            self.close_window = true;
+                        } else {
+                            close_editor = true;
+                        }
                     } else {
                         ed.error = Some(r.message.clone());
                     }
@@ -2531,6 +2773,29 @@ impl FileGuardApp {
         }
 
         self.snap = s;
+        self.resolve_rule_edit();
+    }
+
+    /// In the separate rule-editor window started with `--edit <ID>`, resolves
+    /// the rule from the first connected snapshot. Runs at most once.
+    fn resolve_rule_edit(&mut self) {
+        if self.window_mode != WindowMode::RuleEditor {
+            return;
+        }
+        let Some(id) = self.rule_edit_id else {
+            return;
+        };
+        if self.editor.is_some() || self.rule_edit_error.is_some() || !self.snap.connected {
+            return;
+        }
+        self.rule_edit_id = None;
+        if let Some(rule) = self.snap.rules.iter().find(|r| r.id == id).cloned() {
+            self.editor = Some(rule_editor_for_existing(rule));
+        } else {
+            self.rule_edit_error = Some(format!(
+                "Правило №{id} не найдено (возможно, оно уже удалено)"
+            ));
+        }
     }
 
     /// Adds an event to the notification queue. Repeated events with the same
@@ -2811,52 +3076,24 @@ impl FileGuardApp {
 
     // ---- editor helpers ----------------------------------------------------
 
-    fn open_editor_new(&mut self, initial: Option<(String, &str)>) {
-        let mut rule = Rule::default();
-        rule.mode = FG_MODE_DENY_ALL;
-        rule.access_mask = FG_ACCESS_ALL;
-        rule.recursive = true;
-        rule.enabled = true;
-        if let Some((raw, kind)) = initial {
-            if let Ok(norm) = normalize_dos_path(&raw) {
-                let kind = if is_drive_root(&norm) { "disk" } else { kind };
-                rule.name = default_rule_name_for(&norm);
-                rule.paths.push(PathEntry::new(norm, kind));
-            }
+    /// Opens a new rule in the separate elevated rule-editor window (UAC).
+    /// `initial` optionally prefills one protected path and its kind.
+    fn open_editor_new(&mut self, initial: Option<(String, String)>) {
+        let launch = RuleEditorLaunch::New { path: initial };
+        if let Err(e) = launch_rule_editor_elevated(&launch) {
+            self.note(false, e);
         }
-        self.editor = Some(RuleEditor {
-            kind: EditorKind::New,
-            rule,
-            tab: EditorTab::General,
-            new_process: String::new(),
-            manual_path: String::new(),
-            manual_kind: "folder".to_string(),
-            grant_paths: Vec::new(),
-            grant_processes: Vec::new(),
-            new_grant_process: String::new(),
-            error: None,
-            pending_op: None,
-        });
     }
 
+    /// Opens an existing rule in the separate elevated rule-editor window
+    /// (UAC). Returns `true` when the elevated process was started.
     fn open_editor_for_rule(&mut self, id: u32) -> bool {
-        if let Some(rule) = self.snap.rules.iter().find(|r| r.id == id).cloned() {
-            self.editor = Some(RuleEditor {
-                kind: EditorKind::Edit(rule.id),
-                rule,
-                tab: EditorTab::General,
-                new_process: String::new(),
-                manual_path: String::new(),
-                manual_kind: "folder".to_string(),
-                grant_paths: Vec::new(),
-                grant_processes: Vec::new(),
-                new_grant_process: String::new(),
-                error: None,
-                pending_op: None,
-            });
-            true
-        } else {
-            false
+        match launch_rule_editor_elevated(&RuleEditorLaunch::Edit(id)) {
+            Ok(()) => true,
+            Err(e) => {
+                self.note(false, e);
+                false
+            }
         }
     }
 
@@ -2887,7 +3124,13 @@ impl FileGuardApp {
                         ui.label(RichText::new("Защита файлов и контроль доступа").size(11.5).color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(accent_button("+ Добавить защиту")).clicked() {
+                        if ui
+                            .add(shielded_button("+ Добавить защиту", shield.as_ref(), true))
+                            .on_hover_text(
+                                "Открыть отдельное окно правила защиты от имени администратора (потребуется подтверждение UAC)",
+                            )
+                            .clicked()
+                        {
                             self.add_chooser = true;
                         }
                         if ui
@@ -3216,73 +3459,48 @@ impl FileGuardApp {
         });
         ui.add_space(12.0);
 
-        ui.columns(2, |cols| {
-            // ---- driver card
-            card(&mut cols[0], |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    card_title(ui, "Драйвер FileGuardFilter");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ov.driver.connected {
-                            badge(ui, "ПОДКЛЮЧЁН", GREEN, GREEN_DARK);
-                        } else {
-                            badge(ui, "НЕТ СВЯЗИ", RED, RED_DARK);
-                        }
-                    });
+        // ---- driver card
+        card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                card_title(ui, "Драйвер FileGuardFilter");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ov.driver.connected {
+                        badge(ui, "ПОДКЛЮЧЁН", GREEN, GREEN_DARK);
+                    } else {
+                        badge(ui, "НЕТ СВЯЗИ", RED, RED_DARK);
+                    }
                 });
-                ui.add_space(4.0);
-                egui::Grid::new("ov_driver_grid").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("ov_driver_grid")
+                .num_columns(2)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
                     kv_row(ui, "ABI протокола", &ov.driver.abi_version.to_string());
                     kv_row(ui, "Правил в драйвере", &ov.driver.rule_count.to_string());
                     kv_row(ui, "Записей процессов", &ov.driver.proc_count.to_string());
-                    kv_row(ui, "Событий в кольцевом буфере", &ov.driver.events_pending.to_string());
-                    kv_row(ui, "Потеряно событий (переполнение)", &ov.driver.dropped_events.to_string());
-                    kv_row(ui, "Счётчик драйвера: заблокировано", &fmt_num(ov.driver.total_blocked as i64));
-                    kv_row(ui, "Счётчик драйвера: разрешено", &fmt_num(ov.driver.total_allowed as i64));
-                });
-            });
-
-            // ---- protection card
-            card(&mut cols[1], |ui| {
-                ui.set_min_width(ui.available_width());
-                card_title(ui, "Защита");
-                ui.horizontal(|ui| {
-                    status_dot(ui, if ov.protection_enabled { GREEN } else { RED });
-                    ui.label(
-                        RichText::new(if ov.protection_enabled { "Защита включена" } else { "Защита отключена" })
-                            .size(18.0)
-                            .strong()
-                            .color(if ov.protection_enabled { GREEN } else { RED }),
+                    kv_row(
+                        ui,
+                        "Событий в кольцевом буфере",
+                        &ov.driver.events_pending.to_string(),
+                    );
+                    kv_row(
+                        ui,
+                        "Потеряно событий (переполнение)",
+                        &ov.driver.dropped_events.to_string(),
+                    );
+                    kv_row(
+                        ui,
+                        "Счётчик драйвера: заблокировано",
+                        &fmt_num(ov.driver.total_blocked as i64),
+                    );
+                    kv_row(
+                        ui,
+                        "Счётчик драйвера: разрешено",
+                        &fmt_num(ov.driver.total_allowed as i64),
                     );
                 });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(if ov.protection_enabled {
-                        "Драйвер применяет правила доступа ко всем защищённым объектам."
-                    } else {
-                        "Правила сохранены, но не применяются: доступ ко всем файлам разрешён."
-                    })
-                    .size(12.5)
-                    .color(MUTED),
-                );
-                ui.add_space(10.0);
-                let can = snap.connected && snap.info.can_manage;
-                let label = if ov.protection_enabled { "Отключить защиту" } else { "Включить защиту" };
-                let btn = if ov.protection_enabled { danger_button(label) } else { accent_button(label) };
-                if ui.add_enabled(can, btn).clicked() {
-                    let op = self.begin_op(if ov.protection_enabled { "Защита отключена" } else { "Защита включена" });
-                    self.send(Command::SetProtection { op, enabled: !ov.protection_enabled });
-                }
-                if !can {
-                    ui.label(RichText::new("Требуются права администратора").size(11.5).color(AMBER));
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Журнал событий и статистика ведутся службой в защищённом хранилище (SQLite, ACL: SYSTEM и Администраторы).")
-                        .size(11.5)
-                        .color(MUTED),
-                );
-            });
         });
         ui.add_space(12.0);
 
@@ -3307,6 +3525,7 @@ impl FileGuardApp {
     fn page_files(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
         let can_manage = snap.connected && snap.info.can_manage;
+        let shield = shield_texture(&mut self.exe_icons, ui.ctx());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 page_header(
@@ -3317,7 +3536,13 @@ impl FileGuardApp {
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if ui
-                    .add_enabled(can_manage, accent_button("+ Добавить защиту"))
+                    .add_enabled(
+                        can_manage,
+                        shielded_button("+ Добавить защиту", shield.as_ref(), true),
+                    )
+                    .on_hover_text(
+                        "Открыть отдельное окно правила защиты от имени администратора (потребуется подтверждение UAC)",
+                    )
                     .clicked()
                 {
                     self.add_chooser = true;
@@ -3457,6 +3682,7 @@ impl FileGuardApp {
 
     fn page_rules(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
+        let shield = shield_texture(&mut self.exe_icons, ui.ctx());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 page_header(
@@ -3469,7 +3695,10 @@ impl FileGuardApp {
                 if ui
                     .add_enabled(
                         snap.connected && snap.info.can_manage,
-                        accent_button("+ Добавить правило"),
+                        shielded_button("+ Добавить правило", shield.as_ref(), true),
+                    )
+                    .on_hover_text(
+                        "Открыть отдельное окно правила защиты от имени администратора (потребуется подтверждение UAC)",
                     )
                     .clicked()
                 {
@@ -3614,9 +3843,21 @@ impl FileGuardApp {
                             if rule.processes.is_empty() {
                                 ui.label(RichText::new("список не задан").size(12.5).color(MUTED));
                             } else {
+                                let (access, afg, abg) = process_access_right(rule.mode);
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                     for p in &rule.processes {
-                                        badge(ui, p, TEXT, Color32::from_rgb(40, 52, 72));
+                                        ui.horizontal(|ui| {
+                                            draw_exe_icon(
+                                                ui,
+                                                &mut self.exe_icons,
+                                                &resolve_process_icon_path(p),
+                                                18.0,
+                                            );
+                                            ui.label(RichText::new(p).size(12.5).color(TEXT));
+                                            badge(ui, access, afg, abg);
+                                        });
+                                        ui.add_space(6.0);
                                     }
                                 });
                             }
@@ -3626,13 +3867,19 @@ impl FileGuardApp {
                         if !rule.processes_deny.is_empty() {
                             ui.label(RichText::new("Чёрный список").size(12.5).color(MUTED));
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                 for p in &rule.processes_deny {
-                                    badge(
-                                        ui,
-                                        p,
-                                        Color32::from_rgb(254, 202, 202),
-                                        Color32::from_rgb(127, 29, 29),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        draw_exe_icon(
+                                            ui,
+                                            &mut self.exe_icons,
+                                            &resolve_process_icon_path(p),
+                                            18.0,
+                                        );
+                                        ui.label(RichText::new(p).size(12.5).color(TEXT));
+                                        badge(ui, "Доступ запрещён", RED, RED_DARK);
+                                    });
+                                    ui.add_space(6.0);
                                 }
                             });
                             ui.end_row();
@@ -3650,6 +3897,7 @@ impl FileGuardApp {
                             }
                             ui.label(RichText::new("Профили доступа").size(12.5).color(MUTED));
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                 for proc_name in profile_procs {
                                     let paths: Vec<&str> = rule
                                         .exceptions
@@ -3657,12 +3905,25 @@ impl FileGuardApp {
                                         .filter(|ex| editor_proc_overlap(&ex.process, proc_name))
                                         .map(|ex| ex.path.as_str())
                                         .collect();
-                                    badge(
-                                        ui,
-                                        &format!("{} → {}", proc_name, paths.join(", ")),
-                                        Color32::from_rgb(220, 252, 231),
-                                        Color32::from_rgb(22, 78, 58),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        draw_exe_icon(
+                                            ui,
+                                            &mut self.exe_icons,
+                                            &resolve_process_icon_path(proc_name),
+                                            18.0,
+                                        );
+                                        ui.label(RichText::new(proc_name).size(12.5).color(TEXT));
+                                        badge(ui, "Доступ разрешён", GREEN, GREEN_DARK);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("→ {}", paths.join(", ")))
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
                                 }
                             });
                             ui.end_row();
@@ -5132,7 +5393,7 @@ impl FileGuardApp {
         if !self.add_chooser {
             return;
         }
-        let mut chosen: Option<Option<(String, &'static str)>> = None;
+        let mut chosen: Option<Option<(String, String)>> = None;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("fg_add_chooser"))
             .frame(
@@ -5146,7 +5407,7 @@ impl FileGuardApp {
                 ui.set_width(520.0);
                 ui.label(RichText::new("Что защитить?").size(19.0).strong().color(TEXT));
                 ui.label(
-                    RichText::new("Выберите тип объекта. После выбора откроется окно настройки правила доступа.")
+                    RichText::new("Выберите тип объекта. После выбора откроется отдельное окно настройки правила доступа.")
                         .size(12.5)
                         .color(MUTED),
                 );
@@ -5155,13 +5416,13 @@ impl FileGuardApp {
                 ui.columns(3, |cols| {
                     if cols[0].add(accent_button("Файл...")).clicked() {
                         if let Some(p) = rfd::FileDialog::new().set_title("Выберите файл для защиты").pick_file() {
-                            chosen = Some(Some((p.to_string_lossy().to_string(), "file")));
+                            chosen = Some(Some((p.to_string_lossy().to_string(), "file".to_string())));
                         }
                     }
                     cols[0].label(RichText::new("Один конкретный файл").size(11.5).color(MUTED));
                     if cols[1].add(accent_button("Папка...")).clicked() {
                         if let Some(p) = rfd::FileDialog::new().set_title("Выберите папку для защиты").pick_folder() {
-                            chosen = Some(Some((p.to_string_lossy().to_string(), "folder")));
+                            chosen = Some(Some((p.to_string_lossy().to_string(), "folder".to_string())));
                         }
                     }
                     cols[1].label(RichText::new("Папка (с вложенными файлами)").size(11.5).color(MUTED));
@@ -5178,11 +5439,24 @@ impl FileGuardApp {
                 ui.horizontal_wrapped(|ui| {
                     for d in &drives {
                         if ui.add(ghost_button(d)).clicked() {
-                            chosen = Some(Some((d.clone(), "disk")));
+                            chosen = Some(Some((d.clone(), "disk".to_string())));
                         }
                     }
                 });
-                ui.add_space(14.0);
+                ui.add_space(12.0);
+                Frame::NONE
+                    .fill(ACCENT_DARK)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Окно правила защиты откроется отдельно от имени администратора — потребуется подтверждение UAC.")
+                                .size(11.5)
+                                .color(Color32::from_rgb(191, 219, 254)),
+                        );
+                    });
+                ui.add_space(12.0);
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.add(ghost_button("Отмена")).clicked() {
@@ -5201,77 +5475,80 @@ impl FileGuardApp {
         }
     }
 
-    fn show_editor(&mut self, ctx: &egui::Context) {
-        let Some(mut ed) = self.editor.take() else {
-            return;
-        };
+    /// Renders the add/edit rule form: header, tab strip, scrollable tab
+    /// body, error banner, summary and footer. Used by the separate elevated
+    /// rule-editor window. Returns `(save_requested, cancel_requested)`.
+    fn editor_body(
+        &mut self,
+        ui: &mut Ui,
+        ed: &mut RuleEditor,
+        max_scroll_height: f32,
+    ) -> (bool, bool) {
         let can_save = self.can_manage() && ed.pending_op.is_none();
         let is_new = matches!(ed.kind, EditorKind::New);
         let mut save = false;
         let mut cancel = false;
-
-        let modal = egui::Modal::new(egui::Id::unique("fg_rule_editor"))
-            .frame(
-                Frame::NONE
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(20)),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(700.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(if is_new { "Новое правило защиты" } else { "Редактирование правила защиты" })
-                            .size(19.0)
-                            .strong()
-                            .color(TEXT),
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if is_new {
+                    "Новое правило защиты"
+                } else {
+                    "Редактирование правила защиты"
+                })
+                .size(19.0)
+                .strong()
+                .color(TEXT),
+            );
+            if !is_new {
+                if let EditorKind::Edit(id) = ed.kind {
+                    badge(
+                        ui,
+                        &format!("ID {id}"),
+                        MUTED,
+                        Color32::from_rgb(38, 48, 66),
                     );
-                    if !is_new {
-                        if let EditorKind::Edit(id) = ed.kind {
-                            badge(ui, &format!("ID {id}"), MUTED, Color32::from_rgb(38, 48, 66));
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Объектов: {} · Приложений: {} · Профилей: {}",
-                                ed.rule.paths.len(),
-                                ed.rule.processes.len(),
-                                ed.rule.exceptions.len()
-                            ))
-                            .size(11.5)
-                            .color(MUTED),
-                        );
-                    });
-                });
-                ui.add_space(8.0);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Объектов: {} · Приложений: {} · Профилей: {}",
+                        ed.rule.paths.len(),
+                        ed.rule.processes.len(),
+                        ed.rule.exceptions.len()
+                    ))
+                    .size(11.5)
+                    .color(MUTED),
+                );
+            });
+        });
+        ui.add_space(8.0);
 
-                // Tab strip stays outside the scroll area: every section of
-                // the editor is visible at once and nothing is hidden below
-                // the fold.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(7.0, 6.0);
-                    for t in EditorTab::ALL {
-                        let label = match t {
-                            EditorTab::General => t.title().to_string(),
-                            EditorTab::Objects => format!("{} ({})", t.title(), ed.rule.paths.len()),
-                            EditorTab::Apps => format!("{} ({})", t.title(), ed.rule.processes.len()),
-                            EditorTab::Profiles => format!("{} ({})", t.title(), ed.rule.exceptions.len()),
-                        };
-                        if tab_button(ui, &label, ed.tab == t).clicked() {
-                            ed.tab = t;
-                            ed.error = None;
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
+        // Tab strip stays outside the scroll area: every section of
+        // the editor is visible at once and nothing is hidden below
+        // the fold.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(7.0, 6.0);
+            for t in EditorTab::ALL {
+                let label = match t {
+                    EditorTab::General => t.title().to_string(),
+                    EditorTab::Objects => format!("{} ({})", t.title(), ed.rule.paths.len()),
+                    EditorTab::Apps => format!("{} ({})", t.title(), ed.rule.processes.len()),
+                    EditorTab::Profiles => format!("{} ({})", t.title(), ed.rule.exceptions.len()),
+                };
+                if tab_button(ui, &label, ed.tab == t).clicked() {
+                    ed.tab = t;
+                    ed.error = None;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
 
-                ScrollArea::vertical()
+        ScrollArea::vertical()
                     .id_salt("fg_editor_scroll")
-                    .max_height(430.0)
+                    .max_height(max_scroll_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width() - 12.0);
@@ -5385,7 +5662,7 @@ impl FileGuardApp {
                         }
                         if let Some(i) = remove_path {
                             ed.rule.paths.remove(i);
-                            editor_prune_exceptions(&mut ed);
+                            editor_prune_exceptions(ed);
                         }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -5396,7 +5673,7 @@ impl FileGuardApp {
                                 {
                                     let mut errs = Vec::new();
                                     for p in paths {
-                                        if !editor_add_path(&mut ed, &p.to_string_lossy(), "file") {
+                                        if !editor_add_path(ed, &p.to_string_lossy(), "file") {
                                             if let Some(e) = ed.error.take() {
                                                 errs.push(e);
                                             }
@@ -5414,7 +5691,7 @@ impl FileGuardApp {
                                 {
                                     let mut errs = Vec::new();
                                     for p in paths {
-                                        if !editor_add_path(&mut ed, &p.to_string_lossy(), "folder") {
+                                        if !editor_add_path(ed, &p.to_string_lossy(), "folder") {
                                             if let Some(e) = ed.error.take() {
                                                 errs.push(e);
                                             }
@@ -5444,7 +5721,7 @@ impl FileGuardApp {
                             if ui.button("Добавить путь").clicked() {
                                 let raw = ed.manual_path.clone();
                                 let kind = ed.manual_kind.clone();
-                                if editor_add_path(&mut ed, &raw, &kind) {
+                                if editor_add_path(ed, &raw, &kind) {
                                     ed.manual_path.clear();
                                 }
                             }
@@ -5452,9 +5729,25 @@ impl FileGuardApp {
                             }
                             EditorTab::Apps => {
                         // ---- processes
-                        if ed.rule.mode != FG_MODE_DENY_ALL {
+                        if ed.rule.mode == FG_MODE_DENY_ALL {
+                            Frame::NONE
+                                .fill(AMBER_DARK)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("Режим «Запретить всем»: доступ запрещён всем приложениям, список процессов пока не применяется. Как только вы добавите приложение, правило автоматически переключится на режим «Разрешить только перечисленным» — доступ будет разрешён только приложениям из списка.")
+                                            .size(12.0)
+                                            .color(AMBER),
+                                    );
+                                });
+                            ui.add_space(4.0);
+                        }
+                        {
                             let (list_title, hint) = match ed.rule.mode {
-                                FG_MODE_ALLOW_LISTED => ("Разрешённые приложения", "Доступ разрешён только приложениям из списка; остальные блокируются."),
+                                FG_MODE_DENY_ALL => ("Приложения", "Добавьте одно или несколько приложений вручную или кнопкой «Выбрать программы...». Добавление приложения переключит правило в режим «Разрешить только перечисленным»."),
+                                FG_MODE_ALLOW_LISTED => ("Разрешённые приложения", "Доступ разрешён только приложениям из списка; остальные блокируются. Можно добавить сразу несколько приложений."),
                                 FG_MODE_DENY_LISTED => ("Запрещённые приложения", "Приложениям из списка доступ запрещён; остальные могут работать с объектом."),
                                 FG_MODE_ASK => ("Приложения с постоянным разрешением", "Приложения из списка работают без запроса; для остальных показывается уведомление."),
                                 _ => ("Доверенные приложения", "Доступ разрешён только доверенным приложениям из списка; остальные блокируются."),
@@ -5474,6 +5767,7 @@ impl FileGuardApp {
                                         .inner_margin(Margin::symmetric(8, 3))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
+                                                draw_exe_icon(ui, &mut self.exe_icons, p, 18.0);
                                                 ui.label(RichText::new(p).size(12.5).color(TEXT));
                                                 if ui.small_button("×").clicked() {
                                                     remove_proc = Some(i);
@@ -5486,34 +5780,41 @@ impl FileGuardApp {
                                 ed.rule.processes.remove(i);
                             }
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut ed.new_process)
                                         .hint_text("cmd.exe или C:\\Program Files\\App\\app.exe")
                                         .desired_width(360.0),
                                 );
                                 if ui.button("Добавить приложение").clicked() {
-                                    let p = ed.new_process.trim().trim_matches('"').to_string();
-                                    if p.is_empty() {
-                                        ed.error = Some("Укажите имя или полный путь приложения".into());
-                                    } else if ed.rule.processes.len() >= 16 {
-                                        ed.error = Some("В списке приложения не может быть больше 16 записей".into());
-                                    } else if ed.rule.processes.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
-                                        ed.error = Some("Такое приложение уже есть в списке".into());
-                                    } else {
-                                        ed.rule.processes.push(p);
+                                    let raw = ed.new_process.clone();
+                                    if editor_add_process(ed, &raw) {
                                         ed.new_process.clear();
-                                        ed.error = None;
+                                    }
+                                }
+                                if ui.add(ghost_button("Выбрать программы...")).clicked() {
+                                    if let Some(paths) = rfd::FileDialog::new()
+                                        .set_title("Выберите одно или несколько приложений (.exe)")
+                                        .add_filter("Приложения", &["exe"])
+                                        .pick_files()
+                                    {
+                                        let mut errs = Vec::new();
+                                        for p in paths {
+                                            if !editor_add_process(ed, &p.to_string_lossy()) {
+                                                if let Some(e) = ed.error.take() {
+                                                    errs.push(e);
+                                                }
+                                            }
+                                        }
+                                        if errs.is_empty() {
+                                            ed.error = None;
+                                        } else {
+                                            ed.error = Some(errs.join("; "));
+                                        }
                                     }
                                 }
                             });
                             ui.add_space(6.0);
-                        } else {
-                            ui.label(
-                                RichText::new("Режим «Запретить всем»: доступ запрещён всем приложениям, список процессов не используется.")
-                                    .size(12.0)
-                                    .color(MUTED),
-                            );
                         }
                             }
                             EditorTab::Profiles => {
@@ -5650,7 +5951,7 @@ impl FileGuardApp {
                                     {
                                         let mut errs = Vec::new();
                                         for p in paths {
-                                            if !editor_add_grant_process(&mut ed, &p.to_string_lossy()) {
+                                            if !editor_add_grant_process(ed, &p.to_string_lossy()) {
                                                 if let Some(e) = ed.error.take() {
                                                     errs.push(e);
                                                 }
@@ -5682,7 +5983,7 @@ impl FileGuardApp {
                                 );
                                 if ui.button("Добавить приложение").clicked() {
                                     let raw = ed.new_grant_process.clone();
-                                    if editor_add_grant_process(&mut ed, &raw) {
+                                    if editor_add_grant_process(ed, &raw) {
                                         ed.new_grant_process.clear();
                                     }
                                 }
@@ -5691,7 +5992,7 @@ impl FileGuardApp {
                             let can_grant = !ed.grant_paths.is_empty() && !ed.grant_processes.is_empty();
                             let label = format!("3. Дать доступ выбранным ({} × {})", ed.grant_processes.len(), ed.grant_paths.len());
                             if ui.add_enabled(can_grant, accent_button(&label)).clicked() {
-                                editor_add_profile(&mut ed);
+                                editor_add_profile(ed);
                             }
                         } else {
                             Frame::NONE
@@ -5711,84 +6012,187 @@ impl FileGuardApp {
                         }
                     });
 
-                if let Some(err) = ed.error.clone() {
-                    ui.add_space(8.0);
-                    Frame::NONE
-                        .fill(RED_DARK)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(RichText::new(err).size(12.5).color(RED));
-                        });
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Объектов: {} · Приложений: {} · Профилей доступа: {} · Операции: {}",
-                        ed.rule.paths.len(),
-                        ed.rule.processes.len(),
-                        ed.rule.exceptions.len(),
-                        access_mask_names(ed.rule.access_mask)
-                    ))
-                    .size(11.5)
-                    .color(MUTED),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let save_btn = if is_new { accent_button("Создать правило") } else { accent_button("Сохранить изменения") };
-                    if ui.add_enabled(can_save, save_btn).clicked() {
-                        save = true;
-                    }
-                    if ui.add(ghost_button("Отмена")).clicked() {
-                        cancel = true;
-                    }
-                    if !self.can_manage() {
-                        ui.label(RichText::new("Требуются права администратора").size(12.0).color(AMBER));
-                    } else if ed.pending_op.is_some() {
-                        ui.label(RichText::new("Сохранение...").size(12.0).color(MUTED));
-                    }
+        if let Some(err) = ed.error.clone() {
+            ui.add_space(8.0);
+            Frame::NONE
+                .fill(RED_DARK)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new(err).size(12.5).color(RED));
                 });
-            });
-        if modal.should_close() {
-            cancel = true;
         }
-
-        if cancel {
-            return; // editor remains None
-        }
-        if save {
-            editor_prune_exceptions(&mut ed);
-            if ed.rule.access_mask == 0 {
-                ed.tab = EditorTab::General;
-                ed.error =
-                    Some("Выберите хотя бы одну операцию, на которую действует правило".into());
-            } else if ed.rule.paths.is_empty() {
-                ed.tab = EditorTab::Objects;
-                ed.error = Some("Добавьте хотя бы один защищаемый путь".into());
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "Объектов: {} · Приложений: {} · Профилей доступа: {} · Операции: {}",
+                ed.rule.paths.len(),
+                ed.rule.processes.len(),
+                ed.rule.exceptions.len(),
+                access_mask_names(ed.rule.access_mask)
+            ))
+            .size(11.5)
+            .color(MUTED),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let save_btn = if is_new {
+                accent_button("Создать правило")
             } else {
-                let success = if is_new {
-                    "Правило защиты создано"
-                } else {
-                    "Правило защиты сохранено"
-                };
-                let op = self.begin_op(success);
-                ed.pending_op = Some(op);
-                ed.error = None;
-                let mut rule = ed.rule.clone();
-                match ed.kind {
-                    EditorKind::New => {
-                        rule.id = 0;
-                        self.send(Command::AddRule { op, rule });
-                    }
-                    EditorKind::Edit(id) => {
-                        rule.id = id;
-                        self.send(Command::UpdateRule { op, rule });
-                    }
+                accent_button("Сохранить изменения")
+            };
+            if ui.add_enabled(can_save, save_btn).clicked() {
+                save = true;
+            }
+            if ui.add(ghost_button("Отмена")).clicked() {
+                cancel = true;
+            }
+            if !self.can_manage() {
+                ui.label(
+                    RichText::new("Требуются права администратора")
+                        .size(12.0)
+                        .color(AMBER),
+                );
+            } else if ed.pending_op.is_some() {
+                ui.label(RichText::new("Сохранение...").size(12.0).color(MUTED));
+            }
+        });
+        (save, cancel)
+    }
+
+    /// Validates the edited rule and sends `AddRule`/`UpdateRule` to the
+    /// worker. The editor stays open with `pending_op` set until
+    /// `apply_snapshot` reports the operation result.
+    fn editor_save(&mut self, ed: &mut RuleEditor) {
+        let is_new = matches!(ed.kind, EditorKind::New);
+        editor_prune_exceptions(ed);
+        if ed.rule.access_mask == 0 {
+            ed.tab = EditorTab::General;
+            ed.error = Some("Выберите хотя бы одну операцию, на которую действует правило".into());
+        } else if ed.rule.paths.is_empty() {
+            ed.tab = EditorTab::Objects;
+            ed.error = Some("Добавьте хотя бы один защищаемый путь".into());
+        } else {
+            let success = if is_new {
+                "Правило защиты создано"
+            } else {
+                "Правило защиты сохранено"
+            };
+            let op = self.begin_op(success);
+            ed.pending_op = Some(op);
+            ed.error = None;
+            let mut rule = ed.rule.clone();
+            match ed.kind {
+                EditorKind::New => {
+                    rule.id = 0;
+                    self.send(Command::AddRule { op, rule });
+                }
+                EditorKind::Edit(id) => {
+                    rule.id = id;
+                    self.send(Command::UpdateRule { op, rule });
                 }
             }
         }
-        self.editor = Some(ed);
+    }
+
+    /// Root of the separate elevated rule-editor window (native decorations).
+    /// Shows the editor, a waiting state while `--edit` resolves against the
+    /// first connected snapshot, or an error with «Закрыть» when not found.
+    fn rule_editor_root(&mut self, root: &mut Ui) {
+        let ctx = root.ctx().clone();
+        if self.close_window {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(18)))
+            .show(root, |ui| {
+                Frame::NONE
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if let Some(mut ed) = self.editor.take() {
+                            ui.set_min_height(ui.available_height());
+                            let scroll_h = (ui.available_height() - 175.0).max(180.0);
+                            let (save, cancel) = self.editor_body(ui, &mut ed, scroll_h);
+                            if cancel {
+                                self.close_window = true;
+                                return;
+                            }
+                            if save {
+                                self.editor_save(&mut ed);
+                            }
+                            self.editor = Some(ed);
+                        } else if let Some(err) = self.rule_edit_error.clone() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Не удалось открыть правило защиты")
+                                    .size(19.0)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.add_space(10.0);
+                            Frame::NONE
+                                .fill(RED_DARK)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(RichText::new(err).size(12.5).color(RED));
+                                });
+                            ui.add_space(12.0);
+                            if ui.add(ghost_button("Закрыть")).clicked() {
+                                self.close_window = true;
+                            }
+                        } else if self.rule_edit_id.is_some() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Редактирование правила защиты")
+                                    .size(19.0)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Ожидание службы FileGuard…")
+                                        .size(13.0)
+                                        .color(MUTED),
+                                );
+                            });
+                            ui.add_space(14.0);
+                            if ui.add(ghost_button("Закрыть")).clicked() {
+                                self.close_window = true;
+                            }
+                        } else {
+                            ui.label(RichText::new("Окно закрывается…").size(13.0).color(MUTED));
+                        }
+                    });
+            });
+        if self.close_window {
+            self.editor = None;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let busy = self.editor.as_ref().is_some_and(|e| e.pending_op.is_some());
+            if !busy {
+                self.editor = None;
+                self.rule_edit_error = None;
+                self.rule_edit_id = None;
+                self.close_window = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        if ctx.input(|i| i.viewport().visible()).unwrap_or(true) {
+            ctx.request_repaint_after(Duration::from_millis(350));
+        }
     }
 
     fn show_delete_confirm(&mut self, ctx: &egui::Context) {
@@ -5844,6 +6248,49 @@ impl FileGuardApp {
             self.delete_confirm = None;
         }
     }
+}
+
+/// Builds a rule editor with the default new-rule settings. `initial`
+/// optionally prefills one protected path `(raw_path, kind)`; the kind is
+/// forced to `disk` for a drive root. `EditorKind::Edit` callers overwrite
+/// `rule` afterwards (see `rule_editor_for_existing`).
+fn new_rule_editor(kind: EditorKind, initial: Option<(String, String)>) -> RuleEditor {
+    let mut rule = Rule::default();
+    rule.mode = FG_MODE_DENY_ALL;
+    rule.access_mask = FG_ACCESS_ALL;
+    rule.recursive = true;
+    rule.enabled = true;
+    if let (EditorKind::New, Some((raw, kind))) = (kind, initial) {
+        if let Ok(norm) = normalize_dos_path(&raw) {
+            let kind = if is_drive_root(&norm) {
+                "disk".to_string()
+            } else {
+                kind
+            };
+            rule.name = default_rule_name_for(&norm);
+            rule.paths.push(PathEntry::new(norm, kind));
+        }
+    }
+    RuleEditor {
+        kind,
+        rule,
+        tab: EditorTab::General,
+        new_process: String::new(),
+        manual_path: String::new(),
+        manual_kind: "folder".to_string(),
+        grant_paths: Vec::new(),
+        grant_processes: Vec::new(),
+        new_grant_process: String::new(),
+        error: None,
+        pending_op: None,
+    }
+}
+
+/// Builds a rule editor for an existing rule loaded from a snapshot.
+fn rule_editor_for_existing(rule: Rule) -> RuleEditor {
+    let mut ed = new_rule_editor(EditorKind::Edit(rule.id), None);
+    ed.rule = rule;
+    ed
 }
 
 /// Adds a path to the rule being edited; returns true on success.
@@ -5983,6 +6430,31 @@ fn editor_add_grant_process(ed: &mut RuleEditor, raw: &str) -> bool {
         return false;
     }
     ed.grant_processes.push(proc);
+    ed.error = None;
+    true
+}
+
+/// Adds an application to the edited rule's process list. In «Запретить всем»
+/// mode a successful add automatically switches the rule to
+/// «Разрешить только перечисленным» so the added application takes effect.
+fn editor_add_process(ed: &mut RuleEditor, raw: &str) -> bool {
+    let p = raw.trim().trim_matches('"').to_string();
+    if p.is_empty() {
+        ed.error = Some("Укажите имя или полный путь приложения".into());
+        return false;
+    }
+    if ed.rule.processes.len() >= 16 {
+        ed.error = Some("В списке приложения не может быть больше 16 записей".into());
+        return false;
+    }
+    if ed.rule.processes.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+        ed.error = Some("Такое приложение уже есть в списке".into());
+        return false;
+    }
+    ed.rule.processes.push(p);
+    if ed.rule.mode == FG_MODE_DENY_ALL {
+        ed.rule.mode = FG_MODE_ALLOW_LISTED;
+    }
     ed.error = None;
     true
 }
@@ -6203,9 +6675,10 @@ impl eframe::App for FileGuardApp {
     /// winit/eframe, so its `ui` runs normally on wake-ups.)
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(mut s) = self.rx.try_recv() {
-            if self.settings_only {
-                // The settings window has no tray icon and no notification
-                // cards: do not enqueue events or play alert sounds twice.
+            if self.window_mode != WindowMode::Main {
+                // The settings and rule-editor windows have no tray icon and
+                // no notification cards: do not enqueue events or play alert
+                // sounds twice.
                 s.overview.pending.clear();
                 s.overview.recent.clear();
             }
@@ -6214,7 +6687,7 @@ impl eframe::App for FileGuardApp {
 
         // Tray requests (restore the main window / open Settings) and the
         // live status, counters and journal lines published to the tray icon.
-        if !self.settings_only {
+        if self.window_mode == WindowMode::Main {
             self.handle_tray(ctx);
         }
 
@@ -6233,10 +6706,18 @@ impl eframe::App for FileGuardApp {
         self.hidden_paint.on_ui();
         let ctx = ui.ctx().clone();
 
+        // The separate elevated rule-editor window renders only the rule
+        // form (or the waiting/error state) inside a native title bar; it has
+        // no tray icon, no notifications and closes with its X button.
+        if self.window_mode == WindowMode::RuleEditor {
+            self.rule_editor_root(ui);
+            return;
+        }
+
         // The separate `--settings` window renders only the tabbed settings
         // UI with the native title bar; it has no tray icon, no notification
         // window and closes normally via its title-bar X button.
-        if self.settings_only {
+        if self.window_mode == WindowMode::Settings {
             self.settings_root(ui);
             if ctx.input(|i| i.viewport().visible()).unwrap_or(true) {
                 ctx.request_repaint_after(Duration::from_millis(350));
@@ -6286,7 +6767,6 @@ impl eframe::App for FileGuardApp {
         let ctx = ui.ctx().clone();
         self.show_notification_window(&ctx);
         self.show_add_chooser(&ctx);
-        self.show_editor(&ctx);
         self.show_delete_confirm(&ctx);
 
         // Background worker sends new snapshots; repaint periodically even
@@ -6318,20 +6798,32 @@ fn app_icon() -> std::sync::Arc<egui::IconData> {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let settings_mode = is_settings_launch(&args);
-    let autostart = !settings_mode && is_autostart_launch(&args);
+    let rule_editor_mode = is_rule_editor_launch(&args);
+    let rule_launch = if rule_editor_mode {
+        parse_rule_editor_launch(&args)
+    } else {
+        None
+    };
+    let window_mode = if rule_editor_mode {
+        WindowMode::RuleEditor
+    } else if is_settings_launch(&args) {
+        WindowMode::Settings
+    } else {
+        WindowMode::Main
+    };
+    let autostart = window_mode == WindowMode::Main && is_autostart_launch(&args);
 
     // Single instance: acquire the session-local mutex before eframe creates
-    // any window. The settings window uses its own mutex so it can run next
-    // to the main window. The handle is intentionally kept alive until the
-    // process exits; the OS releases it on exit or crash.
-    let instance = if settings_mode {
-        acquire_settings_instance()
-    } else {
-        acquire_single_instance()
+    // any window. The settings and rule-editor windows use their own mutexes
+    // so they can run next to the main window. The handle is intentionally
+    // kept alive until the process exits; the OS releases it on exit or crash.
+    let instance = match window_mode {
+        WindowMode::Settings => acquire_settings_instance(),
+        WindowMode::RuleEditor => acquire_rule_editor_instance(),
+        WindowMode::Main => acquire_single_instance(),
     };
     let Some(_instance_mutex) = instance else {
-        if !settings_mode && !autostart {
+        if window_mode == WindowMode::Main && !autostart {
             // A normal second launch asks the running instance to show its
             // main window instead of starting another process.
             let _ = tray::activate_existing();
@@ -6341,8 +6833,8 @@ fn main() -> eframe::Result {
         return Ok(());
     };
 
-    let options = if settings_mode {
-        eframe::NativeOptions {
+    let options = match window_mode {
+        WindowMode::Settings => eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("FileGuard — Настройки (администратор)")
                 .with_app_id("FileGuardSettings")
@@ -6355,9 +6847,23 @@ fn main() -> eframe::Result {
                 .with_decorations(true)
                 .with_resizable(true),
             ..Default::default()
-        }
-    } else {
-        eframe::NativeOptions {
+        },
+        WindowMode::RuleEditor => eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("FileGuard — Правило защиты (администратор)")
+                .with_app_id("FileGuardRuleEditor")
+                .with_icon(app_icon())
+                .with_inner_size([860.0, 720.0])
+                .with_min_inner_size([740.0, 600.0])
+                .with_visible(true)
+                // Native title bar: the rule editor is a normal separate
+                // administrator window, closed with its X button or after a
+                // successful save.
+                .with_decorations(true)
+                .with_resizable(true),
+            ..Default::default()
+        },
+        WindowMode::Main => eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("FileGuard — защита файлов")
                 .with_app_id("FileGuard")
@@ -6375,16 +6881,17 @@ fn main() -> eframe::Result {
                 .with_decorations(false)
                 .with_resizable(true),
             ..Default::default()
-        }
+        },
+    };
+    let app_name = match window_mode {
+        WindowMode::Settings => "FileGuardSettings",
+        WindowMode::RuleEditor => "FileGuardRuleEditor",
+        WindowMode::Main => "FileGuard",
     };
     eframe::run_native(
-        if settings_mode {
-            "FileGuardSettings"
-        } else {
-            "FileGuard"
-        },
+        app_name,
         options,
-        Box::new(move |cc| Ok(Box::new(FileGuardApp::new(cc, settings_mode)))),
+        Box::new(move |cc| Ok(Box::new(FileGuardApp::new(cc, window_mode, rule_launch)))),
     )
 }
 
@@ -6570,6 +7077,226 @@ mod launch_tests {
         }
         assert_eq!(EditorTab::ALL.len(), 4);
         assert_eq!(EditorTab::ALL[3].title(), "Профили доступа");
+    }
+}
+
+#[cfg(test)]
+mod rule_launch_tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn rule_editor_launch_parses_new_and_edit_flags() {
+        assert_eq!(
+            parse_rule_editor_launch(&args(&["--rule-editor", "--new"])),
+            Some(RuleEditorLaunch::New { path: None })
+        );
+        // Forgiving: no sub-switch after --rule-editor is a new empty rule.
+        assert_eq!(
+            parse_rule_editor_launch(&args(&["--rule-editor"])),
+            Some(RuleEditorLaunch::New { path: None })
+        );
+        assert_eq!(
+            parse_rule_editor_launch(&args(&[
+                "--rule-editor",
+                "--new",
+                "--path",
+                r"C:\Program Files\Мои файлы\logs",
+                "--kind",
+                "folder",
+            ])),
+            Some(RuleEditorLaunch::New {
+                path: Some((
+                    r"C:\Program Files\Мои файлы\logs".to_string(),
+                    "folder".to_string()
+                ))
+            })
+        );
+        // Kind defaults to "folder" when --path is given without --kind.
+        assert_eq!(
+            parse_rule_editor_launch(&args(&["--rule-editor", "--new", "--path", r"C:\Data"])),
+            Some(RuleEditorLaunch::New {
+                path: Some((r"C:\Data".to_string(), "folder".to_string()))
+            })
+        );
+        assert_eq!(
+            parse_rule_editor_launch(&args(&[
+                "--rule-editor",
+                "--new",
+                "--path",
+                r"D:\",
+                "--kind",
+                "disk",
+            ])),
+            Some(RuleEditorLaunch::New {
+                path: Some((r"D:\".to_string(), "disk".to_string()))
+            })
+        );
+        assert_eq!(
+            parse_rule_editor_launch(&args(&["--rule-editor", "--edit", "98"])),
+            Some(RuleEditorLaunch::Edit(98))
+        );
+        // Invalid/missing id, missing flag or other launch modes -> not the
+        // rule-editor window.
+        assert_eq!(
+            parse_rule_editor_launch(&args(&["--rule-editor", "--edit", "abc"])),
+            None
+        );
+        assert_eq!(
+            parse_rule_editor_launch(&args(&["--rule-editor", "--edit"])),
+            None
+        );
+        assert_eq!(parse_rule_editor_launch(&args(&["--edit", "98"])), None);
+        assert_eq!(parse_rule_editor_launch(&args(&["--settings"])), None);
+        assert_eq!(parse_rule_editor_launch(&args(&["--autostart"])), None);
+        assert_eq!(parse_rule_editor_launch(&args(&[])), None);
+        assert!(is_rule_editor_launch(&args(&[
+            "--rule-editor",
+            "--edit",
+            "5"
+        ])));
+        assert!(!is_rule_editor_launch(&args(&["--settings"])));
+    }
+
+    #[test]
+    fn rule_editor_launch_flags_are_case_insensitive() {
+        assert_eq!(
+            parse_rule_editor_launch(&args(&["--RULE-EDITOR", "--Edit", "7"])),
+            Some(RuleEditorLaunch::Edit(7))
+        );
+        assert_eq!(
+            parse_rule_editor_launch(&args(&[
+                "--Rule-Editor",
+                "--NEW",
+                "--Path",
+                r"C:\Secret\file.txt",
+                "--Kind",
+                "FILE",
+            ])),
+            Some(RuleEditorLaunch::New {
+                path: Some((r"C:\Secret\file.txt".to_string(), "file".to_string()))
+            })
+        );
+    }
+
+    #[test]
+    fn quote_windows_arg_follows_windows_rules() {
+        assert_eq!(quote_windows_arg("plain"), "plain");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\Мои файлы\logs"),
+            r#""C:\Program Files\Мои файлы\logs""#
+        );
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+        // No quoting needed without whitespace or quotes; trailing backslash
+        // is only doubled when the argument is wrapped in quotes.
+        assert_eq!(quote_windows_arg(r"C:\dir\"), r"C:\dir\");
+        assert_eq!(quote_windows_arg(r"C:\My Dir\"), r#""C:\My Dir\\""#);
+    }
+
+    #[test]
+    fn rule_editor_params_round_trip_through_parser() {
+        let launches = [
+            RuleEditorLaunch::New { path: None },
+            RuleEditorLaunch::New {
+                path: Some((
+                    r"C:\Program Files\Мои файлы\logs".to_string(),
+                    "folder".to_string(),
+                )),
+            },
+            RuleEditorLaunch::New {
+                path: Some((r"D:\".to_string(), "disk".to_string())),
+            },
+            RuleEditorLaunch::New {
+                path: Some((r"C:\Secret\file.txt".to_string(), "file".to_string())),
+            },
+            RuleEditorLaunch::Edit(42),
+        ];
+        for launch in launches {
+            let tokens = rule_editor_params(&launch);
+            assert_eq!(tokens[0], "--rule-editor");
+            assert_eq!(parse_rule_editor_launch(&tokens), Some(launch.clone()));
+        }
+        assert_eq!(
+            rule_editor_params(&RuleEditorLaunch::Edit(98)),
+            vec!["--rule-editor", "--edit", "98"]
+        );
+        assert_eq!(
+            rule_editor_params(&RuleEditorLaunch::New {
+                path: Some((r"C:\Program Files\Foo".to_string(), "folder".to_string()))
+            }),
+            vec![
+                "--rule-editor",
+                "--new",
+                "--path",
+                r"C:\Program Files\Foo",
+                "--kind",
+                "folder"
+            ]
+        );
+    }
+
+    #[test]
+    fn rule_editor_command_line_quotes_paths_and_edit_ids() {
+        let new_launch = RuleEditorLaunch::New {
+            path: Some((
+                r"C:\Program Files\Мои файлы\logs".to_string(),
+                "folder".to_string(),
+            )),
+        };
+        assert_eq!(
+            rule_editor_command_line(&new_launch),
+            r#"--rule-editor --new --path "C:\Program Files\Мои файлы\logs" --kind folder"#
+        );
+        assert_eq!(
+            rule_editor_command_line(&RuleEditorLaunch::Edit(98)),
+            "--rule-editor --edit 98"
+        );
+        assert_eq!(
+            rule_editor_command_line(&RuleEditorLaunch::New { path: None }),
+            "--rule-editor --new"
+        );
+    }
+
+    #[test]
+    fn new_rule_editor_prefills_path_and_drive_kind() {
+        let ed = new_rule_editor(EditorKind::New, None);
+        assert!(matches!(ed.kind, EditorKind::New));
+        assert_eq!(ed.rule.mode, FG_MODE_DENY_ALL);
+        assert_eq!(ed.rule.access_mask, FG_ACCESS_ALL);
+        assert!(ed.rule.recursive);
+        assert!(ed.rule.enabled);
+        assert!(ed.rule.paths.is_empty());
+
+        let ed = new_rule_editor(
+            EditorKind::New,
+            Some((
+                r"C:\Program Files\Мои файлы\logs".to_string(),
+                "folder".to_string(),
+            )),
+        );
+        assert_eq!(ed.rule.paths.len(), 1);
+        assert_eq!(ed.rule.paths[0].kind, "folder");
+        assert_eq!(ed.rule.paths[0].path, r"C:\Program Files\Мои файлы\logs");
+        assert_eq!(ed.rule.name, "logs");
+
+        let ed = new_rule_editor(
+            EditorKind::New,
+            Some((r"D:\".to_string(), "folder".to_string())),
+        );
+        assert_eq!(ed.rule.paths[0].kind, "disk");
+        assert_eq!(ed.rule.name, "Диск D:");
+    }
+
+    #[test]
+    fn window_modes_are_distinct() {
+        assert_ne!(WindowMode::Main, WindowMode::RuleEditor);
+        assert_ne!(WindowMode::Main, WindowMode::Settings);
+        assert_ne!(WindowMode::Settings, WindowMode::RuleEditor);
+        assert_eq!(WindowMode::Main, WindowMode::Main);
     }
 }
 
@@ -7028,5 +7755,185 @@ mod editor_tests {
         }];
         editor_prune_exceptions(&mut ed);
         assert!(ed.rule.exceptions.is_empty());
+    }
+
+    #[test]
+    fn editor_add_process_in_deny_all_switches_to_allow_listed() {
+        let mut ed = editor_with(FG_MODE_DENY_ALL, true, &[]);
+        assert!(editor_add_process(&mut ed, "chrome.exe"));
+        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert_eq!(ed.rule.processes, vec!["chrome.exe".to_string()]);
+        assert!(ed.error.is_none());
+        // The next add happens already in allow-list mode and keeps it.
+        assert!(editor_add_process(&mut ed, "notepad.exe"));
+        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert_eq!(ed.rule.processes.len(), 2);
+    }
+
+    #[test]
+    fn editor_add_process_keeps_non_deny_all_modes() {
+        for mode in [
+            FG_MODE_ALLOW_LISTED,
+            FG_MODE_DENY_LISTED,
+            FG_MODE_ASK,
+            FG_MODE_TRUSTED_ONLY,
+        ] {
+            let mut ed = editor_with(mode, true, &[]);
+            assert!(editor_add_process(&mut ed, "chrome.exe"));
+            assert_eq!(ed.rule.mode, mode);
+            assert_eq!(ed.rule.processes, vec!["chrome.exe".to_string()]);
+            assert!(ed.error.is_none());
+        }
+    }
+
+    #[test]
+    fn editor_add_process_rejects_empty_duplicates_and_cap() {
+        let mut ed = editor_with(FG_MODE_DENY_ALL, true, &[]);
+        assert!(!editor_add_process(&mut ed, "  \"\"  "));
+        assert!(ed.error.as_deref().unwrap_or("").contains("Укажите имя"));
+        // Rejected adds must not switch the mode or touch the list.
+        assert_eq!(ed.rule.mode, FG_MODE_DENY_ALL);
+        assert!(ed.rule.processes.is_empty());
+
+        let mut ed = editor_with(FG_MODE_ALLOW_LISTED, true, &[]);
+        assert!(editor_add_process(&mut ed, "chrome.exe"));
+        assert!(!editor_add_process(&mut ed, "CHROME.EXE"));
+        assert!(ed.error.as_deref().unwrap_or("").contains("уже есть"));
+        assert_eq!(ed.rule.processes.len(), 1);
+        for i in 1..16 {
+            assert!(
+                editor_add_process(&mut ed, &format!("app{i}.exe")),
+                "app {i} must be accepted"
+            );
+        }
+        assert_eq!(ed.rule.processes.len(), 16);
+        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert!(!editor_add_process(&mut ed, "extra.exe"));
+        assert!(ed.error.as_deref().unwrap_or("").contains("16"));
+        assert_eq!(ed.rule.processes.len(), 16);
+    }
+
+    #[test]
+    fn editor_add_process_trims_and_strips_quotes() {
+        let mut ed = editor_with(FG_MODE_DENY_ALL, true, &[]);
+        assert!(editor_add_process(
+            &mut ed,
+            "  \"C:\\Program Files\\App\\app.exe\"  "
+        ));
+        assert_eq!(
+            ed.rule.processes,
+            vec![r"C:\Program Files\App\app.exe".to_string()]
+        );
+        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert!(editor_add_process(&mut ed, "  notepad.exe "));
+        assert_eq!(ed.rule.processes[1], "notepad.exe");
+        // Duplicate check runs on the trimmed value.
+        assert!(!editor_add_process(&mut ed, "  NOTEPAD.EXE  "));
+        assert!(ed.error.as_deref().unwrap_or("").contains("уже есть"));
+        assert_eq!(ed.rule.processes.len(), 2);
+    }
+
+    #[test]
+    fn editor_batch_add_processes_adds_all_and_switches_mode() {
+        let mut ed = editor_with(FG_MODE_DENY_ALL, true, &[]);
+        let paths = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"C:\Windows\System32\notepad.exe",
+        ];
+        let mut errs = Vec::new();
+        for p in paths {
+            if !editor_add_process(&mut ed, p) {
+                if let Some(e) = ed.error.take() {
+                    errs.push(e);
+                }
+            }
+        }
+        assert!(errs.is_empty());
+        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert_eq!(
+            ed.rule.processes,
+            paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()
+        );
+        assert!(ed.error.is_none());
+
+        // A duplicate is reported while the valid entry in the same batch is kept.
+        let mut errs = Vec::new();
+        for p in [paths[0], r"C:\Apps\ok.exe"] {
+            if !editor_add_process(&mut ed, p) {
+                if let Some(e) = ed.error.take() {
+                    errs.push(e);
+                }
+            }
+        }
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("уже есть"));
+        assert_eq!(ed.rule.processes.len(), 4);
+
+        // Fill up to the 16-entry cap; further entries report the cap error.
+        for i in 0..12 {
+            assert!(editor_add_process(&mut ed, &format!(r"C:\Apps\a{i}.exe")));
+        }
+        assert_eq!(ed.rule.processes.len(), 16);
+        let mut errs = Vec::new();
+        for p in [r"C:\Apps\overflow1.exe", r"C:\Apps\overflow2.exe"] {
+            if !editor_add_process(&mut ed, p) {
+                if let Some(e) = ed.error.take() {
+                    errs.push(e);
+                }
+            }
+        }
+        assert_eq!(errs.len(), 2);
+        assert!(errs.iter().all(|e| e.contains("16")));
+        assert_eq!(ed.rule.processes.len(), 16);
+    }
+}
+
+#[cfg(test)]
+mod rule_card_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_icon_path_keeps_full_paths_unchanged() {
+        let full = r"C:\Apps\Demo\app.exe";
+        assert_eq!(resolve_process_icon_path(full), full);
+        assert_eq!(
+            resolve_process_icon_path(r#""C:\Program Files\App\app.exe""#),
+            r"C:\Program Files\App\app.exe"
+        );
+        assert_eq!(
+            resolve_process_icon_path(r"C:\A\missing.exe"),
+            r"C:\A\missing.exe"
+        );
+    }
+
+    #[test]
+    fn resolve_icon_path_keeps_unknown_bare_name() {
+        assert_eq!(
+            resolve_process_icon_path("fg_no_such_program_xyz.exe"),
+            "fg_no_such_program_xyz.exe"
+        );
+        assert_eq!(resolve_process_icon_path("  "), "");
+    }
+
+    #[test]
+    fn resolve_icon_path_finds_system_executable() {
+        let resolved = resolve_process_icon_path("cmd.exe");
+        assert!(
+            resolved.contains('\\') && resolved.to_ascii_lowercase().ends_with("cmd.exe"),
+            "unexpected resolved path: {resolved}"
+        );
+    }
+
+    #[test]
+    fn access_right_labels_follow_rule_mode() {
+        for mode in [FG_MODE_ALLOW_LISTED, FG_MODE_ASK, FG_MODE_TRUSTED_ONLY] {
+            let (label, fg, bg) = process_access_right(mode);
+            assert_eq!(label, "Доступ разрешён");
+            assert_eq!((fg, bg), (GREEN, GREEN_DARK));
+        }
+        let (label, fg, bg) = process_access_right(FG_MODE_DENY_LISTED);
+        assert_eq!(label, "Доступ запрещён");
+        assert_eq!((fg, bg), (RED, RED_DARK));
     }
 }
