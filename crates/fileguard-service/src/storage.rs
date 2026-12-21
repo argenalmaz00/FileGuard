@@ -104,6 +104,7 @@ impl Storage {
                 action TEXT NOT NULL,
                 details TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(timestamp_ms);
             CREATE TABLE IF NOT EXISTS meta(
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -846,6 +847,11 @@ impl Storage {
         conn.execute("DELETE FROM events WHERE timestamp_ms < ?1", params![older_than_ms]).map_err(map_err)
     }
 
+    pub fn prune_audit(&self, older_than_ms: i64) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM audit_log WHERE timestamp_ms < ?1", params![older_than_ms]).map_err(map_err)
+    }
+
     pub fn settings(&self) -> Settings {
         let enabled = self.get_meta("protection_enabled").map(|v| v != "0").unwrap_or(true);
         let retention = self
@@ -854,5 +860,84 @@ impl Storage {
             .unwrap_or(30)
             .clamp(1, 3650);
         Settings { protection_enabled: enabled, retention_days: retention }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDb {
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new() -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "fileguard-storage-test-{}-{id}.db",
+                std::process::id()
+            ));
+            Self { path }
+        }
+
+        fn open(&self) -> Storage {
+            Storage::open(&self.path).expect("open temp db")
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            for suffix in ["-wal", "-shm"] {
+                let mut name = self.path.clone().into_os_string();
+                name.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(name));
+            }
+        }
+    }
+
+    #[test]
+    fn prune_events_and_audit_respects_cutoff() {
+        let tmp = TempDb::new();
+        let storage = tmp.open();
+        let mk = |ts: i64| fileguard_core::EventRecord { timestamp_ms: ts, ..Default::default() };
+        assert_eq!(
+            storage.insert_events(&[mk(1_000), mk(5_000), mk(5_001), mk(9_000)]).unwrap(),
+            4
+        );
+        {
+            let conn = storage.conn.lock().unwrap();
+            for (ts, action) in [(1_000, "old"), (5_000, "boundary"), (9_000, "new")] {
+                conn.execute(
+                    "INSERT INTO audit_log(timestamp_ms, user, action, details) VALUES(?1, 'u', ?2, '')",
+                    params![ts, action],
+                )
+                .unwrap();
+            }
+        }
+
+        let cutoff = 5_000;
+        assert_eq!(storage.prune_events(cutoff).unwrap(), 1);
+        assert_eq!(storage.prune_audit(cutoff).unwrap(), 1);
+
+        // Rows exactly at the cutoff stay; only strictly older rows are removed.
+        let (events, total) = storage
+            .list_events(&EventFilter { limit: 100, ..Default::default() })
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e.timestamp_ms >= cutoff));
+        let audit = storage.list_audit(100).unwrap();
+        assert_eq!(audit.len(), 2);
+        assert!(audit.iter().all(|a| a.timestamp_ms >= cutoff));
+
+        // A second pass is a no-op.
+        assert_eq!(storage.prune_events(cutoff).unwrap(), 0);
+        assert_eq!(storage.prune_audit(cutoff).unwrap(), 0);
     }
 }

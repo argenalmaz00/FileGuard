@@ -619,7 +619,7 @@ fn compute_layout(scale: f32, line_count: usize) -> Layout {
     let pad = p(14);
     let radius = p(12);
     let gap = p(8);
-    let icon_size = p(30);
+    let icon_size = p(44);
     let icon_x = pad;
     let icon_y = pad + p(2);
     let text_x = icon_x + icon_size + p(12);
@@ -1540,7 +1540,7 @@ unsafe fn ensure_icons(shared: &TrayShared) {
         shared.icon.store(hicon as isize, Ordering::SeqCst);
     }
     if shared.popup_icon.load(Ordering::SeqCst) == 0 {
-        let big = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR) as HICON;
+        let big = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, 64, 64, LR_DEFAULTCOLOR) as HICON;
         if !big.is_null() {
             shared.popup_icon.store(big as isize, Ordering::SeqCst);
         }

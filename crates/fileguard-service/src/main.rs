@@ -9,6 +9,7 @@
 #![cfg(windows)]
 
 mod driver;
+mod eventlog;
 mod ipc;
 mod protect;
 mod state;
@@ -26,7 +27,7 @@ use windows_service::service_dispatcher;
 use windows_service::{define_windows_service, Result as WinServiceResult};
 
 use state::{db_path, harden_data_dir, log_line, Core, SERVICE_VERSION};
-use storage::Storage;
+use storage::{now_ms, Storage};
 
 const SERVICE_NAME: &str = "FileGuardService";
 
@@ -163,6 +164,7 @@ fn spawn_worker(
     self_protect: bool,
 ) -> Result<std::thread::JoinHandle<()>, String> {
     harden_data_dir();
+    eventlog::init();
     let path = db_path();
     let storage = Arc::new(Storage::open(&path)?);
     let core = Arc::new(Mutex::new(Core::new(storage)));
@@ -177,10 +179,17 @@ fn spawn_worker(
     let handle = std::thread::Builder::new()
         .name("fg-worker".into())
         .spawn(move || {
-            log_line(&format!(
+            let started = format!(
                 "FileGuardService {SERVICE_VERSION} запущен (PID {}), БД: {}",
                 std::process::id(),
                 path.display()
+            );
+            log_line(&started);
+            eventlog::write(&eventlog::service_started(
+                now_ms(),
+                SERVICE_VERSION,
+                std::process::id(),
+                &path.display().to_string(),
             ));
             let mut last_watchdog = Instant::now();
             while !stop.load(Ordering::SeqCst) {
@@ -204,6 +213,8 @@ fn spawn_worker(
                 }
             }
             log_line("FileGuardService остановлен");
+            eventlog::write(&eventlog::service_stopped(now_ms()));
+            eventlog::shutdown();
         })
         .map_err(|e| format!("Не удалось создать рабочий поток: {e}"))?;
     Ok(handle)

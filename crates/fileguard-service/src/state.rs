@@ -1,6 +1,7 @@
 //! Shared service state: SQLite storage + minifilter connection + rule
 //! synchronization logic.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -10,9 +11,17 @@ use fileguard_protocol::paths::{build_device_map, dos_to_nt, normalize_dos_path,
 use fileguard_protocol::*;
 
 use crate::driver::DriverPort;
+use crate::eventlog;
 use crate::storage::{now_ms, Storage};
 
 pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Cutoff timestamp (Unix ms) for retention cleanup of the SQLite journals
+/// (`events`, `audit_log`) and FileGuard's Windows Event Log entries.
+pub fn retention_cutoff_ms(now_ms: i64, retention_days: i64) -> i64 {
+    let days = retention_days.clamp(1, 3650);
+    now_ms.saturating_sub(days.saturating_mul(86_400_000))
+}
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("ProgramData")
@@ -132,6 +141,7 @@ pub struct Core {
     last_connect_attempt: Option<Instant>,
     last_sync_attempt: Option<Instant>,
     last_prune: Option<Instant>,
+    access_flood: eventlog::AccessFloodGate,
 }
 
 fn is_drive_root(p: &str) -> bool {
@@ -349,6 +359,7 @@ impl Core {
             last_connect_attempt: None,
             last_sync_attempt: None,
             last_prune: None,
+            access_flood: eventlog::AccessFloodGate::new(),
         }
     }
 
@@ -516,10 +527,16 @@ impl Core {
             let port = self.driver.as_ref().ok_or_else(|| "драйвер не подключён".to_string())?;
             port.get_events(256)?.1
         };
+        let now = now_ms();
         if raw_events.is_empty() {
+            // Flush a pending flood-control summary when the quota window
+            // rolls over even if there are no new driver events.
+            let empty_names = HashMap::new();
+            for log_record in eventlog::collect_access_records(now, &[], &empty_names, &mut self.access_flood) {
+                eventlog::write(&log_record);
+            }
             return Ok(0);
         }
-        let now = now_ms();
         let mut records = Vec::with_capacity(raw_events.len());
         for ev in raw_events {
             let mut ts = filetime_to_unix_ms(ev.timestamp);
@@ -559,7 +576,20 @@ impl Core {
                 user_sid,
             });
         }
-        self.storage.insert_events(&records)
+        let inserted = self.storage.insert_events(&records)?;
+        let rule_names: HashMap<u32, String> = if records.iter().any(|r| r.rule_id != 0) {
+            self.storage
+                .list_rules()?
+                .into_iter()
+                .map(|r| (r.id, r.name))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        for log_record in eventlog::collect_access_records(now, &records, &rule_names, &mut self.access_flood) {
+            eventlog::write(&log_record);
+        }
+        Ok(inserted)
     }
 
     fn maybe_prune(&mut self) {
@@ -571,10 +601,18 @@ impl Core {
             return;
         }
         self.last_prune = Some(Instant::now());
-        let days = self.storage.settings().retention_days.max(1);
-        let cutoff = now_ms() - days * 86_400_000;
+        let days = self.storage.settings().retention_days;
+        let cutoff = retention_cutoff_ms(now_ms(), days);
         if let Err(e) = self.storage.prune_events(cutoff) {
-            log_line(&format!("Очистка журнала: {e}"));
+            log_line(&format!("Очистка журнала событий: {e}"));
+        }
+        if let Err(e) = self.storage.prune_audit(cutoff) {
+            log_line(&format!("Очистка журнала аудита: {e}"));
+        }
+        match eventlog::prune_older_than(cutoff) {
+            Ok(0) => {}
+            Ok(n) => log_line(&format!("Журнал событий Windows FileGuard: удалено старых записей: {n}")),
+            Err(e) => log_line(&format!("Очистка журнала событий Windows: {e}")),
         }
     }
 
@@ -666,7 +704,7 @@ impl Core {
         })
     }
 
-    pub fn add_rule(&mut self, rule: Rule) -> Result<Rule, String> {
+    pub fn add_rule(&mut self, rule: Rule, user: &str) -> Result<Rule, String> {
         if self.storage.list_rules()?.len() >= FG_MAX_RULES as usize {
             return Err(format!("Достигнут предел в {FG_MAX_RULES} правил"));
         }
@@ -675,17 +713,18 @@ impl Core {
         let stored = self.storage.add_rule(rule)?;
         let sync = self.push_all();
         self.storage.add_audit(
-            "admin",
+            user,
             "Добавлено правило защиты",
             &format!("#{} «{}»: {}", stored.id, stored.name, rule_summary(&stored)),
         )?;
+        eventlog::write(&eventlog::rule_created(now_ms(), &stored, user));
         if let Err(e) = sync {
             return Err(format!("Правило сохранено, но не применено в драйвере: {e}"));
         }
         Ok(stored)
     }
 
-    pub fn update_rule(&mut self, rule: Rule) -> Result<Rule, String> {
+    pub fn update_rule(&mut self, rule: Rule, user: &str) -> Result<Rule, String> {
         if rule.id == 0 {
             return Err("Не указан идентификатор правила".into());
         }
@@ -694,10 +733,11 @@ impl Core {
         let stored = self.storage.update_rule(rule)?;
         let sync = self.push_all();
         self.storage.add_audit(
-            "admin",
+            user,
             "Изменено правило защиты",
             &format!("#{} «{}»: {}", stored.id, stored.name, rule_summary(&stored)),
         )?;
+        eventlog::write(&eventlog::rule_updated(now_ms(), &stored, user));
         if let Err(e) = sync {
             return Err(format!("Правило сохранено, но не применено в драйвере: {e}"));
         }
@@ -714,6 +754,7 @@ impl Core {
         }
         let sync = self.push_all();
         self.storage.add_audit(user, "Удалено правило защиты", &format!("#{} «{}»", id, rule.name))?;
+        eventlog::write(&eventlog::rule_deleted(now_ms(), &rule, user));
         if let Err(e) = sync {
             return Err(format!("Правило удалено, но драйвер не синхронизирован: {e}"));
         }
@@ -730,6 +771,7 @@ impl Core {
             if enabled { "Правило включено" } else { "Правило отключено" },
             &format!("#{} «{}»", rule.id, rule.name),
         )?;
+        eventlog::write(&eventlog::rule_enabled_changed(now_ms(), &rule, enabled, user));
         if let Err(e) = sync {
             return Err(format!("Изменение сохранено, но не применено в драйвере: {e}"));
         }
@@ -781,6 +823,7 @@ impl Core {
             "Процесс добавлен в список разрешённых",
             &format!("#{} «{}»: {}", stored.id, stored.name, p),
         )?;
+        eventlog::write(&eventlog::process_allowed(now_ms(), stored.id, &stored.name, &p, user));
         if let Err(e) = sync {
             return Err(format!("Изменение сохранено, но не применено в драйвере: {e}"));
         }
@@ -823,6 +866,7 @@ impl Core {
             "Процесс добавлен в чёрный список правила",
             &format!("#{} «{}»: {}", stored.id, stored.name, p),
         )?;
+        eventlog::write(&eventlog::process_blacklisted(now_ms(), stored.id, &stored.name, &p, user));
         if let Err(e) = sync {
             return Err(format!("Изменение сохранено, но не применено в драйвере: {e}"));
         }
@@ -945,6 +989,17 @@ impl Core {
             "Разрешён доступ к выбранным объектам",
             &format!("#{} «{}»: {} — {}", rule_id, parent.name, p, targets.join("; ")),
         )?;
+        eventlog::write(&eventlog::paths_allowed(
+            now_ms(),
+            rule_id,
+            &parent.name,
+            &p,
+            &targets,
+            added,
+            acked,
+            user,
+            elevated,
+        ));
         if let Err(e) = sync {
             return Err(format!("Изменение сохранено, но не применено в драйвере: {e}"));
         }
@@ -957,6 +1012,36 @@ impl Core {
         })
     }
 
+    /// Acknowledges one event row (the "keep blocked" answer to a pending
+    /// confirmation). Audit and event log entries are written only when the
+    /// row was actually updated.
+    pub fn ack_confirmation(&mut self, id: i64, user: &str) -> Result<bool, String> {
+        let pending = self.storage.pending_confirmation(id)?;
+        let changed = self.storage.ack_confirmation(id)?;
+        if changed {
+            let (rule_id, rule_name, process, path) = match &pending {
+                Some(ev) => (ev.rule_id, ev.rule_name.as_str(), ev.process.as_str(), ev.path.as_str()),
+                None => (0, "", "", ""),
+            };
+            let details = if pending.is_some() {
+                format!("#{} «{}»: {} — {}", rule_id, rule_name, process, path)
+            } else {
+                format!("событие #{}", id)
+            };
+            self.storage.add_audit(user, "Отказ в доступе подтверждён", &details)?;
+            eventlog::write(&eventlog::confirmation_acknowledged(
+                now_ms(),
+                id,
+                rule_id,
+                rule_name,
+                process,
+                path,
+                user,
+            ));
+        }
+        Ok(changed)
+    }
+
     pub fn set_protection_enabled(&mut self, enabled: bool, user: &str) -> Result<DriverStatus, String> {
         self.storage.set_meta("protection_enabled", if enabled { "1" } else { "0" })?;
         let sync = self.push_all();
@@ -965,6 +1050,7 @@ impl Core {
             if enabled { "Защита включена" } else { "Защита отключена" },
             "Глобальный переключатель защиты",
         )?;
+        eventlog::write(&eventlog::protection_changed(now_ms(), enabled, user));
         if let Err(e) = sync {
             return Err(format!("Настройка сохранена, но не применена в драйвере: {e}"));
         }
@@ -972,6 +1058,7 @@ impl Core {
     }
 
     pub fn update_settings(&mut self, new_settings: Settings, user: &str) -> Result<Settings, String> {
+        let previous = self.storage.settings();
         let retention = new_settings.retention_days.clamp(1, 3650);
         self.storage.set_meta("retention_days", &retention.to_string())?;
         let enabled = new_settings.protection_enabled;
@@ -987,6 +1074,7 @@ impl Core {
                 if saved.protection_enabled { "включена" } else { "отключена" }
             ),
         )?;
+        eventlog::write(&eventlog::settings_changed(now_ms(), &previous, &saved, user));
         if let Err(e) = sync {
             return Err(format!("Настройки сохранены, но не применены в драйвере: {e}"));
         }
@@ -1072,5 +1160,16 @@ mod tests {
         r.access_mask = FG_ACCESS_WRITE;
         let ok = normalize_rule(r).expect("write-only rule");
         assert_eq!(ok.access_mask, FG_ACCESS_WRITE);
+    }
+
+    #[test]
+    fn retention_cutoff_uses_days_and_clamps() {
+        let day = 86_400_000i64;
+        let now = 100 * day + 123;
+        assert_eq!(retention_cutoff_ms(now, 1), now - day);
+        assert_eq!(retention_cutoff_ms(now, 30), now - 30 * day);
+        assert_eq!(retention_cutoff_ms(now, 0), now - day);
+        assert_eq!(retention_cutoff_ms(now, -5), now - day);
+        assert_eq!(retention_cutoff_ms(now, 999_999), now - 3650 * day);
     }
 }

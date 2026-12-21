@@ -557,7 +557,8 @@ try {
         $r4e = Add-FgRule -Name 'Исключения (опрос 2)' -Mode 4 -AccessMask 127 -Paths @("$root\Mode")
         Wait-DriverRuleCount 2 | Out-Null
         $e1 = Invoke-FgRpc -Method 'allow_paths' -Params @{ rule_id = $r1e.id; process = $pyExe; paths = @($fA) }
-        Assert-True 'allow_paths: для режима 1 возвращается ошибка' ($e1.ok -eq $false -and $e1.error -match 'не разрешает') ("error=$($e1.error)")
+        $e1read = Invoke-Native $pyExe @('-c', "print(open(r'$fA', encoding='utf-8').read().strip())")
+        Assert-True 'allow_paths: в режиме 1 создаётся точечное исключение (ABI v5)' ($e1.ok -eq $true -and $e1.result.added -eq 1 -and $e1read.Exit -eq 0) ("ok=$($e1.ok) added=$($e1.result.added) error=$($e1.error) exit=$($e1read.Exit)")
         $e2 = Invoke-FgRpc -Method 'allow_paths' -Params @{ rule_id = 999999; process = $pyExe; paths = @($fA) }
         Assert-True 'allow_paths: неизвестное правило отклонено' ($e2.ok -eq $false -and $e2.error -match 'не найдено') ("error=$($e2.error)")
         $e3 = Invoke-FgRpc -Method 'allow_paths' -Params @{ rule_id = $r4e.id; process = $pyExe; paths = @("$root\Secret\s.txt") }
@@ -628,9 +629,13 @@ try {
         $badDenyProf = Invoke-FgRpc -Method 'update_rule' -Params $profNow
         Assert-True 'профили: исключение для приложения из чёрного списка отклонено' ($badDenyProf.ok -eq $false -and $badDenyProf.error -match 'чёрный список') ("error=$($badDenyProf.error)")
 
-        # Deny-all ignores/clears preconfigured exceptions.
+        # Deny-all keeps preconfigured exceptions (ABI v5); each opens only its own object.
+        Clear-FgRules | Out-Null
         $denProf = Add-FgRule -Name 'Профиль в запрете всем' -Mode 1 -AccessMask 127 -Paths @($profDir) -Exceptions @(@{ process = $profPy; path = $profA })
-        Assert-True 'профили: в режиме «Запретить всем» исключения не сохраняются' (@($denProf.exceptions).Count -eq 0) ("exceptions=$(@($denProf.exceptions).Count)")
+        Wait-DriverRuleCount 1 | Out-Null
+        $denRead = Invoke-Native $profPy @('-c', "print(open(r'$profA', encoding='utf-8').read().strip())")
+        $denOther = Invoke-Native $profPy @('-c', "print(open(r'$profC', encoding='utf-8').read().strip())")
+        Assert-True 'профили: в режиме «Запретить всем» исключение сохраняется и открывает только свой объект' (@($denProf.exceptions).Count -eq 1 -and $denRead.Exit -eq 0 -and $denRead.Out -match 'PROFILE DATA a.txt' -and $denOther.Exit -ne 0) ("exceptions=$(@($denProf.exceptions).Count) read=$($denRead.Exit) other=$($denOther.Exit)")
 
         Clear-FgRules | Out-Null
         Remove-Item -LiteralPath $profDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -644,7 +649,7 @@ try {
         Clear-FgRules | Out-Null
         $rm = Add-FgRule -Name 'Только чтение' -Mode 1 -AccessMask 1 -Paths @($m); Wait-DriverRuleCount 1 | Out-Null
         Assert-Denied 'маска READ: чтение файла запрещено' { [System.IO.File]::ReadAllText("$m\m.txt") }
-        Assert-Allowed 'маска READ: листинг каталога разрешён' { (Get-ChildItem $m).Count }
+        Assert-Denied 'маска READ: листинг каталога запрещён (READ включает LIST_DIR)' { (Get-ChildItem $m).Count }
         Assert-Allowed 'маска READ: запись в файл разрешена' { $fs = [System.IO.File]::Open("$m\w.txt", [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write); $b = [System.Text.Encoding]::ASCII.GetBytes('0123456789ABCDEF'); $fs.Write($b, 0, 16); $fs.Close(); 'ok' }
         [System.IO.File]::WriteAllText("$m\w.txt", 'MODE WRITE TARGET')
         Assert-Allowed 'маска READ: создание и удаление файла разрешены' { [System.IO.File]::WriteAllText("$m\new_ok.txt", 'x'); [System.IO.File]::Delete("$m\new_ok.txt"); 'ok' }

@@ -516,13 +516,13 @@ fn dispatch(state: &Arc<Mutex<Core>>, method: &str, params: Value, auth: ClientA
         "add_rule" => {
             let rule: Rule = from_value(params)?;
             let mut core = state.lock().unwrap_or_else(|e| e.into_inner());
-            to_value(core.add_rule(rule)?)
+            to_value(core.add_rule(rule, &user)?)
         }
 
         "update_rule" => {
             let rule: Rule = from_value(params)?;
             let mut core = state.lock().unwrap_or_else(|e| e.into_inner());
-            to_value(core.update_rule(rule)?)
+            to_value(core.update_rule(rule, &user)?)
         }
 
         "delete_rule" => {
@@ -569,13 +569,13 @@ fn dispatch(state: &Arc<Mutex<Core>>, method: &str, params: Value, auth: ClientA
 
         "ack_confirmation" => {
             let id: i64 = get_field(&params, "id")?;
-            let core = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut core = state.lock().unwrap_or_else(|e| e.into_inner());
             // A caller without management rights may only answer a
             // still-pending prompt; arbitrary event ids are rejected.
             if !auth.can_manage && core.storage.pending_confirmation(id)?.is_none() {
                 return Err("Запрос подтверждения не найден или уже обработан".into());
             }
-            let changed = core.storage.ack_confirmation(id)?;
+            let changed = core.ack_confirmation(id, &user)?;
             Ok(json!({ "acknowledged": changed }))
         }
 

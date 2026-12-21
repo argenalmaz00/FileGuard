@@ -8,6 +8,7 @@ Inputs:
 Outputs:
     crates/fileguard-gui/assets/fileguard.ico   (16..256 px, uncompressed BMP frames)
     crates/fileguard-gui/assets/icon_64.rgba    (64x64 straight RGBA for egui)
+    crates/fileguard-gui/assets/icon_256.rgba   (256x256 straight RGBA for the window icon)
 
 The emblem is centred on a square transparent canvas with a small margin so
 that small 16/24/32 px icon sizes stay recognisable on the taskbar and in the
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "Центральная эмблема FileGuard на прозрачном фоне.png"
 ICO_OUT = ROOT / "crates" / "fileguard-gui" / "assets" / "fileguard.ico"
 RGBA_OUT = ROOT / "crates" / "fileguard-gui" / "assets" / "icon_64.rgba"
+RGBA_256_OUT = ROOT / "crates" / "fileguard-gui" / "assets" / "icon_256.rgba"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 MARGIN = 0.05  # fraction of the square side kept transparent around the emblem
 
@@ -55,8 +57,10 @@ def main() -> int:
         bitmap_format="bmp",
     )
     RGBA_OUT.write_bytes(logo.resize((64, 64), Image.Resampling.LANCZOS).tobytes())
+    RGBA_256_OUT.write_bytes(logo.resize((256, 256), Image.Resampling.LANCZOS).tobytes())
     print(f"Icon written: {ICO_OUT} ({ICO_OUT.stat().st_size} bytes, sizes {SIZES})")
     print(f"RGBA written: {RGBA_OUT} ({RGBA_OUT.stat().st_size} bytes)")
+    print(f"RGBA written: {RGBA_256_OUT} ({RGBA_256_OUT.stat().st_size} bytes)")
     return 0
 
 

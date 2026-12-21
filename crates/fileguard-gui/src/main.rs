@@ -12,7 +12,10 @@
 //! right away, and administrator rights (UAC) are requested only when the
 //! user clicks «Сохранить» / «Создать правило». That click starts an elevated
 //! helper (`--apply-settings` / `--apply-rule`) which applies the change to
-//! the service and reports the result back to the window.
+//! the service and reports the result back to the window. The same pattern
+//! (`--apply-notif-action`) lets the «Разрешить» button of a blocked-application
+//! notification request UAC elevation when the service did not grant this
+//! client management rights.
 //! The visual language is the "Paper Ledger" design (`theme.rs`): the
 //! palette follows the Windows light/dark app setting live.
 
@@ -69,8 +72,18 @@ const NOTIF_ROW_H: f32 = 28.0;
 const ENTER_SECS: f32 = 0.30;
 const LEAVE_SECS: f32 = 0.22;
 const NOTIF_AUTO_CLOSE_SECS: u64 = 18;
+/// Idle time after which the auto-close countdown of notification cards
+/// pauses: a user who stepped away for a short while must find the card still
+/// on screen when they come back. The countdown resumes on the next input.
+const NOTIF_IDLE_PAUSE_MS: u64 = 10_000;
 const NOTIF_MAX_ENTRIES: usize = 64;
 const NOTIF_MAX_QUEUE: usize = 24;
+/// How many missed notifications are kept for the Overview list.
+const MISSED_MAX_ITEMS: usize = 50;
+/// Compact missed-notification rows shown on the Overview before the full list.
+const MISSED_COMPACT_ROWS: usize = 2;
+/// Maximum height of the object list inside the missed-notification modal.
+const MISSED_ENTRIES_MAX_H: f32 = 150.0;
 
 // ---------------------------------------------------------------------------
 // Small utilities
@@ -461,6 +474,157 @@ fn apply_rule_from_file(request_path: &str) -> Result<(), String> {
     ipc::execute_sync(cmd)
 }
 
+/// Result-file format shared by the elevated helpers: `ok` on success and
+/// `err:<message>` on failure.
+fn helper_result_text(outcome: &Result<(), String>) -> String {
+    match outcome {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("err:{e}"),
+    }
+}
+
+/// Parses the result file written by an elevated helper. An empty error text
+/// falls back to a generic failure message.
+fn parse_helper_result(text: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text == "ok" {
+        Ok(())
+    } else {
+        let msg = text.strip_prefix("err:").unwrap_or(text).trim();
+        Err(if msg.is_empty() {
+            "Операция не выполнена".to_string()
+        } else {
+            msg.to_string()
+        })
+    }
+}
+
+/// Request written to a temporary JSON file and executed by the elevated
+/// `--apply-notif-action` helper when the «Разрешить» action of a notification
+/// card changes protection rules and this client lacks management rights.
+/// Plain-denial allows carry an empty `ack_ids` list (they answer no «Спрашивать
+/// пользователя» prompt); pending confirmation rows acknowledge their event id.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum NotifActionRequest {
+    AllowPaths {
+        rule_id: u32,
+        process: String,
+        paths: Vec<String>,
+        #[serde(default)]
+        ack_ids: Vec<i64>,
+    },
+    BlacklistProcess {
+        rule_id: u32,
+        process: String,
+    },
+}
+
+impl NotifActionRequest {
+    /// The synchronous IPC command the helper sends to the service.
+    fn into_command(self) -> Command {
+        match self {
+            NotifActionRequest::AllowPaths {
+                rule_id,
+                process,
+                paths,
+                ack_ids,
+            } => Command::AllowPaths {
+                op: 1,
+                rule_id,
+                process,
+                paths,
+                ack_ids,
+            },
+            NotifActionRequest::BlacklistProcess { rule_id, process } => {
+                Command::BlacklistProcess {
+                    op: 1,
+                    rule_id,
+                    process,
+                }
+            }
+        }
+    }
+}
+
+/// Parses the elevated helper switches
+/// `--apply-notif-action <request.json> <result-file>`. The helper executes
+/// the notification action synchronously against the service, writes `ok` or
+/// `err:<message>` to the result file and exits without opening a window.
+fn parse_apply_notif_action(args: &[String]) -> Option<(String, String)> {
+    let idx = args
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case("--apply-notif-action"))?;
+    let request = args.get(idx + 1)?.clone();
+    let result = args.get(idx + 2)?.clone();
+    Some((request, result))
+}
+
+/// Executes one `--apply-notif-action` request against the service
+/// (synchronous; the helper process runs elevated).
+fn apply_notif_action_from_file(request_path: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(request_path)
+        .map_err(|e| format!("Не удалось прочитать задание действия: {e}"))?;
+    let req: NotifActionRequest = serde_json::from_str(&text)
+        .map_err(|e| format!("Некорректное задание действия: {e}"))?;
+    ipc::execute_sync(req.into_command())
+}
+
+/// State of a notification action waiting for the elevated
+/// `--apply-notif-action` helper.
+struct ElevatedNotifAction {
+    request_path: std::path::PathBuf,
+    result_path: std::path::PathBuf,
+    started: Instant,
+    /// Notification card to slide out once the helper reports success.
+    /// `None` for pending-list rows (the next snapshot drops the resolved row).
+    card_uid: Option<u64>,
+    /// Banner text shown when the helper reports `ok`.
+    success_msg: String,
+}
+
+/// Hands a notification action to an elevated helper process: writes the
+/// request to a temp JSON file and starts `--apply-notif-action` through UAC.
+/// Returns the temp paths polled for the helper's result. On a cancelled UAC
+/// prompt (`Err`) the request file is removed and the card stays on screen.
+fn launch_notif_action_elevated(
+    req: &NotifActionRequest,
+    card_uid: Option<u64>,
+    success_msg: &str,
+) -> Result<ElevatedNotifAction, String> {
+    let stamp = chrono::Local::now().timestamp_millis();
+    let pid = std::process::id();
+    let tag = match card_uid {
+        Some(uid) => format!("{pid}-{stamp}-{uid}"),
+        None => format!("{pid}-{stamp}"),
+    };
+    let base = std::env::temp_dir();
+    let request_path = base.join(format!("fileguard-notif-action-{tag}.json"));
+    let result_path = base.join(format!("fileguard-notif-action-{tag}.res"));
+    let payload = serde_json::to_string(req)
+        .map_err(|e| format!("Не удалось подготовить действие: {e}"))?;
+    std::fs::write(&request_path, payload)
+        .map_err(|e| format!("Не удалось записать задание действия: {e}"))?;
+    let params = format!(
+        "--apply-notif-action {} {}",
+        quote_windows_arg(&request_path.to_string_lossy()),
+        quote_windows_arg(&result_path.to_string_lossy()),
+    );
+    match launch_elevated_with_params(&params, "Разрешение доступа") {
+        Ok(()) => Ok(ElevatedNotifAction {
+            request_path,
+            result_path,
+            started: Instant::now(),
+            card_uid,
+            success_msg: success_msg.to_string(),
+        }),
+        Err(e) => {
+            let _ = std::fs::remove_file(&request_path);
+            Err(e)
+        }
+    }
+}
+
 /// State of a rule save waiting for the elevated `--apply-rule` helper.
 struct ElevatedRuleSave {
     request_path: std::path::PathBuf,
@@ -718,8 +882,14 @@ fn mask_for_editor(mask: u32) -> u32 {
 }
 
 /// Application emblem: 64x64 straight RGBA, generated from the source PNG by
-/// tools\make_icon.py. It is both the executable icon and the in-app logo.
+/// tools\make_icon.py. Used for the in-app emblem (title bar, editor/wizard
+/// headers), drawn as a texture.
 const ICON_64: &[u8] = include_bytes!("../assets/icon_64.rgba");
+
+/// Application icon: 256x256 straight RGBA (the 256 px frame of the .ico),
+/// written by tools\make_icon.py. Handed to Windows for the taskbar, Alt+Tab
+/// and the window class so the shell does not have to upscale a 64 px frame.
+const ICON_256: &[u8] = include_bytes!("../assets/icon_256.rgba");
 
 /// Linearly interpolates two opaque colours (`t` in `0.0..=1.0`).
 fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -855,31 +1025,6 @@ fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
     ui.painter().rect_filled(rect, CornerRadius::same(2), bg);
     let text_pos = egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley, fg);
-}
-
-/// Same as [`badge`], but with a coloured status dot before the label. The dot
-/// is part of the same widget, so a wrapping row never separates them.
-fn badge_dot(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, dot: Color32) {
-    let font = mono_font(9.5);
-    let galley = ui.painter().layout_no_wrap(ensure_upper(text), font, fg);
-    let pad_x = 6.0;
-    let dot_area = 10.0;
-    let size = egui::vec2(galley.size().x + pad_x * 2.0 + dot_area, 18.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(2), bg);
-    ui.painter().circle_filled(
-        egui::pos2(rect.left() + pad_x + 2.5, rect.center().y),
-        2.8,
-        dot,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad_x + dot_area,
-            rect.center().y - galley.size().y / 2.0,
-        ),
-        galley,
-        fg,
-    );
 }
 
 /// Uppercases ASCII/lowercase Cyrillic for tag labels; tags are always drawn
@@ -1080,20 +1225,31 @@ fn danger_button(text: &str) -> egui::Button<'static> {
     .corner_radius(CornerRadius::same(3))
 }
 
-/// Primary positive action ("Разрешить") of the notification window.
-fn success_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(text.to_owned())
-            .color(col_on_patina())
-            .strong(),
-    )
-    .fill(col_patina_solid())
-    .corner_radius(CornerRadius::same(3))
+/// Primary positive action ("Разрешить") of the pending-request list.
+/// `shield` adds the Windows UAC shield when allowing would change a rule and
+/// this client has no management rights.
+fn success_button(text: &str, shield: Option<&egui::TextureHandle>) -> egui::Button<'static> {
+    let label = RichText::new(text.to_owned())
+        .color(col_on_patina())
+        .strong();
+    let btn = match shield {
+        Some(tex) => {
+            let img = egui::Image::new(egui::load::SizedTexture::new(
+                tex.id(),
+                egui::vec2(13.0, 14.0),
+            ));
+            egui::Button::new((img, label)).gap(5.0)
+        }
+        None => egui::Button::new(label),
+    };
+    btn.fill(col_patina_solid())
+        .corner_radius(CornerRadius::same(3))
 }
 
 /// "Разрешить" button of a blocked notification. When `shield` is set, the
 /// Windows UAC shield is shown before the label: allowing a plain denial
-/// changes the protection rule, which a read-only client cannot do. The
+/// changes the protection rule, which a read-only client cannot do directly.
+/// The button stays clickable and starts an elevated helper (UAC prompt). The
 /// shield therefore only appears when the service did not grant this client
 /// management rights (`ServiceInfo::can_manage`). For "ask user" prompts
 /// (mode 4) the shield is omitted because an ordinary user answers them
@@ -1164,6 +1320,21 @@ fn ghost_button(text: &str) -> egui::Button<'static> {
         .corner_radius(CornerRadius::same(3))
 }
 
+/// Paper secondary button: a visible input-paper cap with a hairline border
+/// and a semibold ink label. Used for window-level secondary actions such as
+/// «Быстрое правило» so they read as real buttons instead of plain text.
+fn secondary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(text.to_owned())
+            .size(12.5)
+            .color(col_ink())
+            .strong(),
+    )
+    .fill(col_input())
+    .stroke(Stroke::new(1.0, col_border_strong()))
+    .corner_radius(CornerRadius::same(3))
+}
+
 /// Decision buttons of one pending request: [Разрешить] [Оставить блокировку]
 /// [В чёрный список]. They are added right-to-left, so the layout must be
 /// `Layout::right_to_left`.
@@ -1173,6 +1344,7 @@ fn pending_buttons(
     deny_ok: bool,
     allow_tip: &str,
     deny_tip: &str,
+    allow_shield: Option<&egui::TextureHandle>,
 ) -> Option<NotifAction> {
     let mut action = None;
     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1190,7 +1362,7 @@ fn pending_buttons(
     {
         action = Some(NotifAction::KeepBlocked);
     }
-    let allow = ui.add_enabled(allow_ok, success_button("Разрешить"));
+    let allow = ui.add_enabled(allow_ok, success_button("Разрешить", allow_shield));
     if allow.clicked() {
         action = Some(NotifAction::Allow);
     }
@@ -1200,56 +1372,193 @@ fn pending_buttons(
     action
 }
 
-/// Page header of the ledger: the application emblem in a framed stamp on the
-/// left, then the monospace crumb "FILEGUARD / 0N", a DIN-style display title
-/// and a muted one-line subtitle. The emblem gives every main screen a clear
-/// visual anchor instead of a bare, empty strip.
+/// One-line object summary of a missed notification plus the full list for a
+/// tooltip: the first requested path, «ещё N» and how many objects are checked
+/// for the Allow action.
+fn missed_object_summary(item: &NotifItem) -> (String, String) {
+    if item.entries.is_empty() {
+        return ("Объекты не указаны".to_string(), String::new());
+    }
+    let first = &item.entries[0];
+    let mut line = first.path.clone();
+    if item.entries.len() > 1 {
+        line.push_str(&format!("  ·  ещё {}", item.entries.len() - 1));
+    }
+    let checked = item.checked_count();
+    if checked != item.entries.len() {
+        line.push_str(&format!("  ·  отмечено {checked}/{}", item.entries.len()));
+    }
+    let tip = item
+        .entries
+        .iter()
+        .map(|e| e.path.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (line, tip)
+}
+
+/// Text block of one missed notification, shared by the compact Overview row
+/// and the full list modal. Returns `true` when «Подробнее» was clicked.
+fn missed_item_text(ui: &mut Ui, item: &NotifItem, compact: bool) -> bool {
+    let ask = item.kind == NotifKind::Ask;
+    let mut more = false;
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.horizontal(|ui| {
+        let title = if ask {
+            "Запрос доступа"
+        } else {
+            "Доступ запрещён"
+        };
+        let color = if ask { col_ink() } else { col_vermilion_deep() };
+        ui.label(
+            RichText::new(title)
+                .font(display_font(if compact { 15.0 } else { 16.0 }))
+                .color(color),
+        );
+        if item.count > 1 {
+            badge(ui, &format!("×{}", item.count), col_muted(), col_neutral_bg());
+        }
+    });
+    let w = ui.available_width().max(120.0);
+    let app_line = if item.process.trim().is_empty() {
+        format!("Процесс не определён  ·  PID {}", item.pid)
+    } else {
+        format!("{}  ·  PID {}", proc_short(&item.process), item.pid)
+    };
+    let r = ui.add_sized(
+        [w, 15.0],
+        egui::Label::new(
+            RichText::new(&app_line)
+                .font(mono_font(10.5))
+                .color(col_ink()),
+        )
+        .truncate(),
+    );
+    let app_tip = if item.process.trim().is_empty() {
+        app_line.clone()
+    } else {
+        item.process.clone()
+    };
+    let _ = r.on_hover_text(app_tip);
+    let (obj_line, obj_tip) = missed_object_summary(item);
+    let r = ui.add_sized(
+        [w, 15.0],
+        egui::Label::new(RichText::new(&obj_line).size(11.0).color(col_text())).truncate(),
+    );
+    let _ = r.on_hover_text(obj_tip);
+    let when = if compact {
+        short_time(item.timestamp_ms)
+    } else {
+        time_full(item.timestamp_ms)
+    };
+    let meta = format!("{when}  ·  {}", item.rule_label());
+    let r = ui.add_sized(
+        [w, 15.0],
+        egui::Label::new(RichText::new(&meta).size(11.0).color(col_muted())).truncate(),
+    );
+    let _ = r.on_hover_text(&meta);
+    if compact {
+        let link = ui.add(
+            egui::Label::new(
+                RichText::new("Подробнее →")
+                    .size(10.5)
+                    .color(col_patina_deep()),
+            )
+            .sense(Sense::click()),
+        );
+        if link.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            more = true;
+        }
+    }
+    more
+}
+
+/// Decision buttons of one missed notification: [Разрешить] [Закрыть /
+/// Оставить блокировку] [В чёрный список]. Must be called inside a
+/// right-to-left layout. `busy` disables every action while an elevated helper
+/// or an asynchronous service command for this item is in flight.
+#[allow(clippy::too_many_arguments)]
+fn missed_action_buttons(
+    ui: &mut Ui,
+    item: &NotifItem,
+    allow_ok: bool,
+    deny_ok: bool,
+    keep_ok: bool,
+    allow_tip: &str,
+    deny_tip: &str,
+    shield: Option<&egui::TextureHandle>,
+    busy: bool,
+) -> Option<NotifAction> {
+    let mut action = None;
+    ui.spacing_mut().item_spacing.x = 5.0;
+    let deny = ui.add_enabled(!busy && deny_ok, card_danger_button("В чёрный список"));
+    if deny.clicked() {
+        action = Some(NotifAction::Blacklist);
+    }
+    if !deny_ok && !deny_tip.is_empty() {
+        deny.on_disabled_hover_text(deny_tip);
+    }
+    let keep_label = if item.kind == NotifKind::Ask {
+        "Оставить блокировку"
+    } else {
+        "Закрыть"
+    };
+    let keep = ui.add_enabled(!busy && keep_ok, card_keep_button(keep_label));
+    if keep.clicked() {
+        action = Some(NotifAction::KeepBlocked);
+    }
+    let n_entries = item.entries.len();
+    let n_checked = item.checked_count();
+    let allow_label = if n_entries > 1 {
+        format!("Разрешить ({n_checked}/{n_entries})")
+    } else {
+        "Разрешить".to_string()
+    };
+    let ask_ready = item.kind != NotifKind::Ask || !item.event_ids.is_empty();
+    let allow = ui.add_enabled(
+        !busy && allow_ok && n_checked > 0 && ask_ready,
+        allow_button(&allow_label, shield, 12.0),
+    );
+    if allow.clicked() {
+        action = Some(NotifAction::AllowPaths);
+    }
+    if !allow_ok && !allow_tip.is_empty() {
+        allow.on_disabled_hover_text(allow_tip);
+    }
+    action
+}
+
+/// Page header of the ledger: the monospace crumb "FILEGUARD / 0N" with a
+/// short ledger rule, a DIN-style display title and a muted one-line
+/// subtitle, all in a clean left-aligned column. The application emblem is
+/// not repeated here: it lives once in the title bar, while the navigation
+/// rail carries its own icon for every page.
 fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
     let page = page_number_for_title(title);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        let (stamp, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(stamp, CornerRadius::same(4), col_panel());
-        painter.rect_stroke(
-            stamp,
-            CornerRadius::same(4),
-            Stroke::new(1.0, col_border()),
-            StrokeKind::Inside,
-        );
-        // Short gold ledger mark in the corner of the stamp.
-        let mark = Rect::from_min_max(
-            egui::pos2(stamp.left() + 4.0, stamp.bottom() - 7.0),
-            egui::pos2(stamp.left() + 16.0, stamp.bottom() - 5.0),
-        );
-        painter.rect_filled(mark, CornerRadius::ZERO, col_gold());
-        draw_logo_at(painter, stamp.shrink(9.0));
-        ui.add_space(2.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(
-                    RichText::new(format!("FILEGUARD / {page}"))
-                        .font(mono_font(9.5))
-                        .color(col_faint()),
-                );
-                let (rule_rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 8.0), Sense::hover());
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(rule_rect.left(), rule_rect.center().y),
-                        egui::pos2(rule_rect.right(), rule_rect.center().y),
-                    ],
-                    Stroke::new(1.0, col_border_strong()),
-                );
-            });
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(
-                RichText::new(title)
-                    .font(display_font(26.0))
-                    .color(col_ink()),
+                RichText::new(format!("FILEGUARD / {page}"))
+                    .font(mono_font(9.5))
+                    .color(col_faint()),
             );
-            ui.label(RichText::new(subtitle).size(12.0).color(col_muted()));
+            let (rule_rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 8.0), Sense::hover());
+            ui.painter().line_segment(
+                [
+                    egui::pos2(rule_rect.left(), rule_rect.center().y),
+                    egui::pos2(rule_rect.right(), rule_rect.center().y),
+                ],
+                Stroke::new(1.0, col_border_strong()),
+            );
         });
+        ui.label(
+            RichText::new(title)
+                .font(display_font(26.0))
+                .color(col_ink()),
+        );
+        ui.label(RichText::new(subtitle).size(12.0).color(col_muted()));
     });
     ui.add_space(10.0);
 }
@@ -1372,8 +1681,67 @@ fn state_cell(ui: &mut Ui, allowed: bool) {
     );
 }
 
+/// Fixed column widths of the kernel-events ledger (logical points). Their
+/// sum plus the gaps is always wider than the content area of the main
+/// window, so the table keeps its readable layout and scrolls sideways
+/// instead of squeezing its columns.
+const EVENTS_COL_W: [f32; 10] = [
+    124.0, // Время
+    128.0, // Решение
+    124.0, // Приложение
+    54.0,  // PID
+    140.0, // Пользователь
+    112.0, // Операция
+    150.0, // Доступ
+    280.0, // Объект
+    128.0, // Правило
+    136.0, // Причина
+];
+
+/// Horizontal gap between columns of the events ledger.
+const EVENTS_COL_GAP: f32 = 12.0;
+
+/// Maximum visible height of the events table box for long journals. The table
+/// scrolls its rows vertically inside this bound, so the horizontal scroll bar
+/// stays pinned at the bottom of the visible box even when the journal has
+/// hundreds of rows.
+const EVENTS_TABLE_MAX_H: f32 = 400.0;
+
+/// Largest number of event rows used without the bounded viewport: a header
+/// row plus this many rows (about 23 + 25 px per row with the paper style)
+/// still fit under [`EVENTS_TABLE_MAX_H`] with some margin. Shorter and equal
+/// lists get a horizontal-only scroll area, so no idle vertical scroll bar is
+/// drawn and the mouse wheel stays with the page.
+const EVENTS_FITTING_ROWS: usize = 14;
+
+/// Minimum content width of the events ledger grid: all ten column widths
+/// plus the nine gaps between them.
+fn events_grid_min_width() -> f32 {
+    EVENTS_COL_W.iter().sum::<f32>()
+        + EVENTS_COL_GAP * (EVENTS_COL_W.len().saturating_sub(1)) as f32
+}
+
+/// Puts one cell of the events ledger into a fixed-width box so every column
+/// keeps its width from [`EVENTS_COL_W`].
+fn events_cell(ui: &mut Ui, width: f32, add_contents: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 18.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            add_contents(ui);
+        },
+    );
+}
+
 /// Ledger table of kernel events: monospace uppercase heads, hairline rows,
-/// ink paths, muted reasons. Scrolls horizontally when the window is narrow.
+/// ink paths, muted reasons. The ten columns keep fixed widths wider than the
+/// page, so the table scrolls sideways instead of squeezing its columns. Long
+/// journals are bounded to [`EVENTS_TABLE_MAX_H`], so the rows scroll inside a
+/// visible viewport and the always-visible horizontal bar sits at the bottom
+/// of that viewport instead of hundreds of rows below. A plain mouse wheel
+/// scrolls the rows (and the page outside the box), never the table sideways.
 fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
     if events.is_empty() {
         ui.add_space(4.0);
@@ -1381,130 +1749,197 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
         ui.add_space(4.0);
         return;
     }
-    ScrollArea::horizontal()
-        .id_salt("fg_events_scroll")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            egui::Grid::new("fg_events_grid")
-                .num_columns(10)
-                .spacing([12.0, 5.0])
-                .show(ui, |ui| {
-                    for h in [
-                        "Время",
-                        "Решение",
-                        "Приложение",
-                        "PID",
-                        "Пользователь",
-                        "Операция",
-                        "Доступ",
-                        "Объект",
-                        "Правило",
-                        "Причина",
-                    ] {
-                        ui.label(
-                            RichText::new(ensure_upper(h))
-                                .font(mono_font(9.5))
-                                .color(col_faint()),
-                        );
-                    }
-                    ui.end_row();
-                    for e in events {
-                        ui.label(
-                            RichText::new(time_full(e.timestamp_ms))
-                                .font(mono_font(10.5))
-                                .color(col_muted()),
-                        );
-                        state_cell(ui, e.decision != FG_DECISION_DENY);
-                        let pname = proc_short(&e.process);
-                        let r = ui.add_sized(
-                            [120.0, 18.0],
-                            egui::Label::new(
-                                RichText::new(pname)
-                                    .font(mono_font(11.5))
-                                    .color(col_ink()),
-                            )
-                            .truncate(),
-                        );
-                        let tip = if e.process.is_empty() {
-                            "Процесс не определён (системный/сетевой запрос)".to_string()
-                        } else {
-                            e.process.clone()
-                        };
-                        let _ = r.on_hover_text(tip);
-                        ui.label(
-                            RichText::new(e.pid.to_string())
-                                .font(mono_font(10.5))
-                                .color(col_muted()),
-                        );
-                        let user_txt = if e.user_name.is_empty() {
-                            "не определён".to_string()
-                        } else {
-                            e.user_name.clone()
-                        };
-                        let r = ui.add_sized(
-                            [140.0, 18.0],
-                            egui::Label::new(
-                                RichText::new(&user_txt).size(12.0).color(
-                                    if e.user_name.is_empty() {
-                                        col_muted()
-                                    } else {
-                                        col_text()
-                                    },
-                                ),
-                            )
-                            .truncate(),
-                        );
-                        let user_tip = if e.user_sid.is_empty() {
-                            user_txt.clone()
-                        } else {
-                            format!("{user_txt}\nSID: {}", e.user_sid)
-                        };
-                        let _ = r.on_hover_text(user_tip);
-                        ui.label(RichText::new(operation_name(e.operation)).size(12.0));
-                        let mask_txt = access_mask_names(e.access_mask);
-                        let r = ui.add_sized(
-                            [150.0, 18.0],
-                            egui::Label::new(
-                                RichText::new(&mask_txt).size(11.5).color(col_muted()),
-                            )
-                            .truncate(),
-                        );
-                        let _ = r.on_hover_text(mask_txt);
-                        let r = ui.add_sized(
-                            [300.0, 18.0],
-                            egui::Label::new(
-                                RichText::new(&e.path)
-                                    .font(mono_font(11.5))
-                                    .color(col_ink()),
-                            )
-                            .truncate(),
-                        );
-                        let _ = r.on_hover_text(&e.path);
-                        let rule_txt = if e.rule_name.is_empty() {
-                            format!("Правило #{}", e.rule_id)
-                        } else {
-                            e.rule_name.clone()
-                        };
-                        let r = ui.add_sized(
-                            [140.0, 18.0],
-                            egui::Label::new(RichText::new(&rule_txt).size(12.0)).truncate(),
-                        );
-                        let _ = r.on_hover_text(rule_txt);
-                        let mut reason = reason_name(e.reason).to_string();
-                        if e.flags & FG_EVENT_FLAG_NEEDS_CONFIRMATION != 0 {
-                            reason.push_str(" · запрос");
+    let table_w = ui.available_width().max(1.0);
+    let min_w = events_grid_min_width();
+    let long = events.len() > EVENTS_FITTING_ROWS;
+    // Scope the scroll-bar colours: the paper style draws bar handles with
+    // the inactive widget background, which is too faint on the card. Use
+    // stroke colours instead — muted at rest, ink on hover, gold while dragged.
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.scroll.foreground_color = true;
+        style.visuals.widgets.inactive.fg_stroke.color = col_muted();
+        style.visuals.widgets.hovered.fg_stroke.color = col_ink();
+        style.visuals.widgets.active.fg_stroke.color = col_gold_deep();
+        // Long journals get a bounded two-axis viewport: the rows scroll
+        // vertically inside EVENTS_TABLE_MAX_H, so the horizontal bar stays
+        // pinned to the bottom of the visible box. Short lists fit as they
+        // are: a horizontal-only area that leaves the mouse wheel to the page
+        // and draws no idle vertical scroll bar.
+        let area = if long {
+            ScrollArea::both().max_height(EVENTS_TABLE_MAX_H)
+        } else {
+            ScrollArea::horizontal().scroll_source(egui::scroll_area::ScrollSource {
+                mouse_wheel: false,
+                ..egui::scroll_area::ScrollSource::default()
+            })
+        };
+        area.id_salt("fg_events_scroll")
+            .max_width(table_w)
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                ui.set_min_width(min_w);
+                egui::Grid::new("fg_events_grid")
+                    .num_columns(EVENTS_COL_W.len())
+                    .spacing([EVENTS_COL_GAP, 5.0])
+                    .show(ui, |ui| {
+                        for (h, w) in [
+                            "Время",
+                            "Решение",
+                            "Приложение",
+                            "PID",
+                            "Пользователь",
+                            "Операция",
+                            "Доступ",
+                            "Объект",
+                            "Правило",
+                            "Причина",
+                        ]
+                        .into_iter()
+                        .zip(EVENTS_COL_W)
+                        {
+                            events_cell(ui, w, |ui| {
+                                ui.label(
+                                    RichText::new(ensure_upper(h))
+                                        .font(mono_font(9.5))
+                                        .color(col_faint()),
+                                );
+                            });
                         }
-                        ui.label(RichText::new(reason).size(11.5).color(
-                            if e.decision == FG_DECISION_DENY {
-                                col_vermilion_deep()
-                            } else {
-                                col_muted()
-                            },
-                        ));
                         ui.end_row();
-                    }
-                });
-        });
+                        for e in events {
+                            // Время
+                            events_cell(ui, EVENTS_COL_W[0], |ui| {
+                                ui.label(
+                                    RichText::new(time_full(e.timestamp_ms))
+                                        .font(mono_font(10.5))
+                                        .color(col_muted()),
+                                );
+                            });
+                            // Решение
+                            events_cell(ui, EVENTS_COL_W[1], |ui| {
+                                state_cell(ui, e.decision != FG_DECISION_DENY);
+                            });
+                            // Приложение
+                            events_cell(ui, EVENTS_COL_W[2], |ui| {
+                                let pname = proc_short(&e.process);
+                                let r = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(pname)
+                                            .font(mono_font(11.5))
+                                            .color(col_ink()),
+                                    )
+                                    .truncate(),
+                                );
+                                let tip = if e.process.is_empty() {
+                                    "Процесс не определён (системный/сетевой запрос)".to_string()
+                                } else {
+                                    e.process.clone()
+                                };
+                                let _ = r.on_hover_text(tip);
+                            });
+                            // PID
+                            events_cell(ui, EVENTS_COL_W[3], |ui| {
+                                ui.label(
+                                    RichText::new(e.pid.to_string())
+                                        .font(mono_font(10.5))
+                                        .color(col_muted()),
+                                );
+                            });
+                            // Пользователь
+                            events_cell(ui, EVENTS_COL_W[4], |ui| {
+                                let user_txt = if e.user_name.is_empty() {
+                                    "не определён".to_string()
+                                } else {
+                                    e.user_name.clone()
+                                };
+                                let r = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&user_txt).size(12.0).color(
+                                            if e.user_name.is_empty() {
+                                                col_muted()
+                                            } else {
+                                                col_text()
+                                            },
+                                        ),
+                                    )
+                                    .truncate(),
+                                );
+                                let user_tip = if e.user_sid.is_empty() {
+                                    user_txt.clone()
+                                } else {
+                                    format!("{user_txt}\nSID: {}", e.user_sid)
+                                };
+                                let _ = r.on_hover_text(user_tip);
+                            });
+                            // Операция
+                            events_cell(ui, EVENTS_COL_W[5], |ui| {
+                                ui.label(RichText::new(operation_name(e.operation)).size(12.0));
+                            });
+                            // Доступ
+                            events_cell(ui, EVENTS_COL_W[6], |ui| {
+                                let mask_txt = access_mask_names(e.access_mask);
+                                let r = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&mask_txt)
+                                            .size(11.5)
+                                            .color(col_muted()),
+                                    )
+                                    .truncate(),
+                                );
+                                let _ = r.on_hover_text(mask_txt);
+                            });
+                            // Объект
+                            events_cell(ui, EVENTS_COL_W[7], |ui| {
+                                let r = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&e.path)
+                                            .font(mono_font(11.5))
+                                            .color(col_ink()),
+                                    )
+                                    .truncate(),
+                                );
+                                let _ = r.on_hover_text(&e.path);
+                            });
+                            // Правило
+                            events_cell(ui, EVENTS_COL_W[8], |ui| {
+                                let rule_txt = if e.rule_name.is_empty() {
+                                    format!("Правило #{}", e.rule_id)
+                                } else {
+                                    e.rule_name.clone()
+                                };
+                                let r = ui.add(
+                                    egui::Label::new(RichText::new(&rule_txt).size(12.0))
+                                        .truncate(),
+                                );
+                                let _ = r.on_hover_text(rule_txt);
+                            });
+                            // Причина
+                            events_cell(ui, EVENTS_COL_W[9], |ui| {
+                                let mut reason = reason_name(e.reason).to_string();
+                                if e.flags & FG_EVENT_FLAG_NEEDS_CONFIRMATION != 0 {
+                                    reason.push_str(" · запрос");
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(reason).size(11.5).color(
+                                            if e.decision == FG_DECISION_DENY {
+                                                col_vermilion_deep()
+                                            } else {
+                                                col_muted()
+                                            },
+                                        ),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(2.0);
+            });
+    });
 }
 
 /// One horizontal bar of a breakdown: truncated label, recessed track with a
@@ -1628,6 +2063,178 @@ impl Page {
             Page::Monitoring => "Журнал в реальном времени",
             Page::Stats => "Сводные показатели",
             Page::Audit => "Аудит изменений",
+        }
+    }
+
+    /// Distinct vector icon shown next to this page in the navigation rail.
+    fn icon(self) -> PageIcon {
+        match self {
+            Page::Overview => PageIcon::Gauge,
+            Page::Files => PageIcon::Shield,
+            Page::Rules => PageIcon::Sliders,
+            Page::Monitoring => PageIcon::Pulse,
+            Page::Stats => PageIcon::Bars,
+            Page::Audit => PageIcon::Clock,
+        }
+    }
+}
+
+/// Vector icon kinds of the navigation rail: one distinct icon per [`Page`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PageIcon {
+    /// Speedometer gauge — Overview.
+    Gauge,
+    /// Shield with a check mark — Protected files.
+    Shield,
+    /// Three sliders — Access rules.
+    Sliders,
+    /// Heartbeat trace — Monitoring.
+    Pulse,
+    /// Bar chart — Statistics.
+    Bars,
+    /// Clock face — Event history.
+    Clock,
+}
+
+impl PageIcon {
+    const ALL: [PageIcon; 6] = [
+        PageIcon::Gauge,
+        PageIcon::Shield,
+        PageIcon::Sliders,
+        PageIcon::Pulse,
+        PageIcon::Bars,
+        PageIcon::Clock,
+    ];
+}
+
+/// Geometry of one navigation-rail entry (logical points, relative to the
+/// entry's left edge): `[icon 20 px][ledger number][title/hint column]`. The
+/// icon sits near the left edge, the number and the text column follow to its
+/// right, and the text column ends 8 px before the rail edge (see
+/// [`paint_nav_line`], which elides the longest hints when needed).
+const NAV_ICON_X: f32 = 9.0;
+const NAV_ICON_SIZE: f32 = 20.0;
+const NAV_NUM_X: f32 = 35.0;
+const NAV_TEXT_X: f32 = 63.0;
+
+/// Outer width of the navigation rail (including its 8 px side margins). The
+/// shifted text column still leaves a gap before the rail edge; the longest
+/// hint («Журнал в реальном времени») is elided with an ellipsis.
+const NAV_RAIL_W: f32 = 214.0;
+
+/// Height of one navigation-rail entry.
+const NAV_ITEM_H: f32 = 46.0;
+
+/// Paints one line of navigation-rail text (title or hint), starting at
+/// `top_left`, and elides it with an ellipsis if it does not fit into
+/// `max_width` (for instance while the rail's scroll bar is shown). Keeps the
+/// shifted icon layout from spilling the longest hints over the rail edge.
+fn paint_nav_line(
+    painter: &egui::Painter,
+    top_left: egui::Pos2,
+    max_width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, max_width.max(8.0));
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
+    painter.galley(top_left, galley, color);
+}
+
+/// Paints the navigation-rail icon of `page` into `rect` (a square box, about
+/// 20 px) using `color`. Every icon is drawn from egui primitives on a 20×20
+/// design grid, so it stays crisp at any DPI and follows the active palette.
+fn page_icon(painter: &egui::Painter, rect: Rect, page: Page, color: Color32) {
+    debug_assert!(PageIcon::ALL.contains(&page.icon()));
+    let map = |x: f32, y: f32| {
+        egui::pos2(
+            rect.left() + x / 20.0 * rect.width(),
+            rect.top() + y / 20.0 * rect.height(),
+        )
+    };
+    let k = rect.width() / 20.0;
+    let stroke = Stroke::new((1.5 * k).max(1.0), color);
+    let thin = Stroke::new((1.2 * k).max(1.0), color);
+    match page.icon() {
+        PageIcon::Gauge => {
+            // Speedometer arc opening downward, needle and hub.
+            let c = map(10.0, 12.5);
+            let r = 8.0 * k;
+            let arc: Vec<egui::Pos2> = (0..=14)
+                .map(|i| {
+                    let deg = 200.0 - 220.0 * (i as f32 / 14.0);
+                    let a = deg.to_radians();
+                    egui::pos2(c.x + r * a.cos(), c.y - r * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.line_segment([c, map(13.8, 6.6)], stroke);
+            painter.circle_filled(c, 1.7 * k, color);
+            painter.line_segment([map(4.0, 16.8), map(16.0, 16.8)], thin);
+        }
+        PageIcon::Shield => {
+            // Shield outline with a check mark in the middle.
+            painter.add(egui::Shape::line(
+                vec![
+                    map(10.0, 2.4),
+                    map(16.0, 4.6),
+                    map(16.0, 9.2),
+                    map(14.6, 13.0),
+                    map(10.0, 17.4),
+                    map(5.4, 13.0),
+                    map(4.0, 9.2),
+                    map(4.0, 4.6),
+                    map(10.0, 2.4),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![map(7.4, 9.9), map(9.3, 11.8), map(12.9, 7.9)],
+                stroke,
+            ));
+        }
+        PageIcon::Sliders => {
+            // Three horizontal tracks with knobs at different positions.
+            for (y, knob_x) in [(5.5, 12.8), (10.0, 7.0), (14.5, 14.0)] {
+                painter.line_segment([map(2.6, y), map(17.4, y)], thin);
+                painter.circle_filled(map(knob_x, y), 2.1 * k, color);
+            }
+        }
+        PageIcon::Pulse => {
+            // Monitoring trace: flat, spike up, deep dip, flat.
+            painter.add(egui::Shape::line(
+                vec![
+                    map(2.0, 10.6),
+                    map(5.4, 10.6),
+                    map(7.4, 5.0),
+                    map(10.6, 15.6),
+                    map(12.6, 10.6),
+                    map(18.0, 10.6),
+                ],
+                stroke,
+            ));
+        }
+        PageIcon::Bars => {
+            // Bar chart on a baseline: three columns of different heights.
+            painter.line_segment([map(3.0, 16.6), map(17.6, 16.6)], thin);
+            for (x0, y0) in [(4.4, 10.4), (8.6, 5.0), (12.8, 8.0)] {
+                painter.rect_filled(
+                    Rect::from_min_max(map(x0, y0), map(x0 + 3.0, 16.6)),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
+        }
+        PageIcon::Clock => {
+            // Clock face with hour and minute hands (event history).
+            let c = map(10.0, 10.6);
+            painter.circle_stroke(c, 7.2 * k, stroke);
+            painter.line_segment([c, map(10.0, 6.2)], stroke);
+            painter.line_segment([c, map(13.3, 12.3)], stroke);
+            painter.circle_filled(c, 1.4 * k, color);
         }
     }
 }
@@ -1849,7 +2456,7 @@ struct RuleEditor {
 // Notification model (separate frameless window + pending list in main window)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NotifKind {
     /// Rule mode 4 ("Спрашивать пользователя"): a pending confirmation.
     Ask,
@@ -1905,6 +2512,10 @@ struct NotifItem {
     remaining_secs: u32,
     /// When the user resolved the card: it slides out and is then removed.
     leaving: Option<Instant>,
+    /// True when the user made a decision (allow/keep blocked/blacklist).
+    /// Such cards never land in the missed-notification list; cards that
+    /// auto-close or are dismissed with «Закрыть» keep this `false`.
+    resolved: bool,
 }
 
 /// Human-readable reference to a protection rule for notification cards and
@@ -1943,6 +2554,145 @@ impl NotifItem {
     }
 }
 
+/// Identity of a missed notification: repeated denials/requests for the same
+/// rule, process and reason are merged into one entry instead of flooding the
+/// Overview list.
+fn missed_same_key(a: &NotifItem, b: &NotifItem) -> bool {
+    a.kind == b.kind
+        && a.rule_id == b.rule_id
+        && a.reason == b.reason
+        && a.process.trim().eq_ignore_ascii_case(b.process.trim())
+}
+
+/// Merges a repeated notification into an existing missed item. The user's
+/// checkbox choices are kept, new objects are appended checked, and the item
+/// keeps its `uid` so a pending elevated action can still find it.
+fn merge_missed_item(existing: &mut NotifItem, item: &NotifItem) {
+    existing.pid = item.pid;
+    existing.user = item.user.clone();
+    existing.user_sid = item.user_sid.clone();
+    existing.timestamp_ms = existing.timestamp_ms.max(item.timestamp_ms);
+    existing.rule_name = item.rule_name.clone();
+    existing.rule_mode = item.rule_mode;
+    existing.count = existing.count.saturating_add(item.count);
+    existing.remaining_secs = 0;
+    existing.visible_for = Duration::ZERO;
+    existing.visible_since = None;
+    existing.leaving = None;
+    for id in &item.event_ids {
+        if !existing.event_ids.contains(id) && existing.event_ids.len() < NOTIF_MAX_ENTRIES * 4 {
+            existing.event_ids.push(*id);
+        }
+    }
+    for e in &item.entries {
+        if let Some(dst) = existing
+            .entries
+            .iter_mut()
+            .find(|d| d.path.eq_ignore_ascii_case(&e.path))
+        {
+            for id in &e.event_ids {
+                if !dst.event_ids.contains(id) && dst.event_ids.len() < 64 {
+                    dst.event_ids.push(*id);
+                }
+            }
+            dst.latest_event_id = dst.latest_event_id.max(e.latest_event_id);
+            dst.timestamp_ms = dst.timestamp_ms.max(e.timestamp_ms);
+            dst.operation = e.operation;
+            dst.access_mask = e.access_mask;
+            dst.pid = e.pid;
+            dst.count = dst.count.saturating_add(e.count);
+            // Keep dst.checked: the user's choice for this object.
+        } else if existing.entries.len() < NOTIF_MAX_ENTRIES {
+            existing.entries.push(e.clone());
+        }
+    }
+}
+
+/// Newest first; the uid breaks ties so the order is deterministic.
+fn sort_missed(missed: &mut [NotifItem]) {
+    missed.sort_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| b.uid.cmp(&a.uid))
+    });
+}
+
+/// Records a notification that left the stack without a user decision.
+/// Resolved items are ignored, repeated events merge into the existing entry
+/// and the list is capped to the newest [`MISSED_MAX_ITEMS`].
+fn record_missed(missed: &mut Vec<NotifItem>, mut item: NotifItem, next_uid: &mut u64) {
+    if item.resolved {
+        return;
+    }
+    item.leaving = None;
+    item.visible_since = None;
+    item.visible_for = Duration::ZERO;
+    item.remaining_secs = 0;
+    if let Some(existing) = missed.iter_mut().find(|m| missed_same_key(m, &item)) {
+        merge_missed_item(existing, &item);
+        sort_missed(missed);
+        missed.truncate(MISSED_MAX_ITEMS);
+        return;
+    }
+    let highest = missed.iter().map(|m| m.uid).max().unwrap_or(0);
+    if item.uid == 0 || missed.iter().any(|m| m.uid == item.uid) {
+        *next_uid = (*next_uid).max(highest) + 1;
+        item.uid = *next_uid;
+    } else {
+        *next_uid = (*next_uid).max(item.uid);
+    }
+    missed.push(item);
+    sort_missed(missed);
+    missed.truncate(MISSED_MAX_ITEMS);
+}
+
+/// Removes one missed item by uid. Returns `true` when the item was present.
+fn drop_missed(missed: &mut Vec<NotifItem>, uid: u64) -> bool {
+    let before = missed.len();
+    missed.retain(|m| m.uid != uid);
+    missed.len() != before
+}
+
+/// Drops event ids of missed "ask user" items that are no longer pending in
+/// the service. Such ids cannot be acknowledged or allowed any more; an item
+/// without any live ids disappears from the missed list.
+///
+/// `muted_pending` is deliberately not applied here: it is set exactly when
+/// the user dismisses an "ask user" card, which is what puts the item into the
+/// missed list in the first place. Muting only suppresses the pop-up again; it
+/// must not hide the dismissed prompt from this list.
+fn prune_missed_ask(missed: &mut Vec<NotifItem>, pending_ids: &HashSet<i64>) {
+    for item in missed.iter_mut().filter(|m| m.kind == NotifKind::Ask) {
+        item.event_ids.retain(|id| pending_ids.contains(id));
+        for e in &mut item.entries {
+            e.event_ids.retain(|id| pending_ids.contains(id));
+        }
+        item.entries.retain(|e| !e.event_ids.is_empty());
+    }
+    missed.retain(|m| {
+        m.kind != NotifKind::Ask || (!m.event_ids.is_empty() && !m.entries.is_empty())
+    });
+}
+
+/// The Overview list and its modal do not repeat "ask user" prompts that are
+/// still shown in the pending card: that card already offers the decision.
+/// A prompt dismissed from the notification window is recorded in the missed
+/// list as a fallback and becomes visible only if the pending card no longer
+/// covers it (normally it is pruned as stale instead).
+fn missed_hidden_by_pending(item: &NotifItem, pending_ids: &HashSet<i64>) -> bool {
+    item.kind == NotifKind::Ask && item.event_ids.iter().any(|id| pending_ids.contains(id))
+}
+
+fn visible_missed<'a>(
+    missed: &'a [NotifItem],
+    pending_ids: &HashSet<i64>,
+) -> Vec<&'a NotifItem> {
+    missed
+        .iter()
+        .filter(|m| !missed_hidden_by_pending(m, pending_ids))
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NotifAction {
     /// Add the whole application to the rule's allow list (main window's
@@ -1953,6 +2703,27 @@ enum NotifAction {
     KeepBlocked,
     Blacklist,
     Close,
+}
+
+/// Result of applying a notification action. It separates "the user decided"
+/// (never recorded as missed) from "dismissed without a decision" (recorded).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NotifOutcome {
+    /// The decision was applied locally (Keep blocked); no service answer is
+    /// awaited. The card can leave and a missed-list item is dropped.
+    Resolved,
+    /// An asynchronous service command was sent; its op result reports
+    /// success. Notification cards leave optimistically, missed items stay
+    /// until the op succeeds.
+    PendingOp(u64),
+    /// The elevated helper is running; the card/missed item stays until it
+    /// reports success.
+    PendingElevation,
+    /// The user closed the card without deciding; it lands in the missed list.
+    Dismissed,
+    /// Nothing was done (action unavailable, no objects checked, or UAC was
+    /// cancelled).
+    Ignored,
 }
 
 /// State shared between the main viewport and the deferred viewport of the
@@ -1979,6 +2750,11 @@ struct NotifView {
     actions: Vec<(u64, NotifAction)>,
     /// Checkbox changes from the window: `(item uid, path or all, checked)`.
     toggles: Vec<(u64, Option<String>, bool)>,
+    /// Whether the pointer was over the notification viewport on its last
+    /// paint. Written by the deferred viewport and read by the root viewport to
+    /// pause the auto-close countdown while the user reads the card. Kept
+    /// outside `NotifShared` so hover changes never republish the card stack.
+    hovered: bool,
 }
 
 impl NotifView {
@@ -1994,6 +2770,7 @@ impl NotifView {
             icons: HashMap::new(),
             actions: Vec::new(),
             toggles: Vec::new(),
+            hovered: false,
         }
     }
 }
@@ -2003,14 +2780,17 @@ impl NotifView {
 ///
 /// Privilege model (decided by the service, see `ServiceInfo::can_manage`):
 ///  * "ask user" prompts (rule mode 4) are runtime questions to the person at
-///    the console: an ordinary user may allow the requested objects or keep
-///    them blocked;
+///    the console: an ordinary user may allow the requested objects directly
+///    or keep them blocked;
 ///  * a plain denial from a blocking rule (allow-list, deny-list, trusted
 ///    only, deny-all) is policy enforcement. Allowing the application changes
-///    the rule, so the service only accepts it from a client it trusts to
-///    manage (`can_manage`: elevated token or the installed GUI under an
-///    administrator account). A read-only client sees the action disabled
-///    with an explanatory hint; the GUI never relaunches itself elevated.
+///    the rule, so the service only accepts it from a client with management
+///    rights. Without them the «Разрешить» button stays enabled, shows the
+///    Windows UAC shield and runs the change through the elevated
+///    `--apply-notif-action` helper (one UAC prompt; see
+///    [`notif_allow_needs_admin`]);
+///  * "В чёрный список" still requires management rights directly, so it is
+///    disabled with an explanatory tooltip on a read-only client.
 fn notif_button_flags(
     can_manage: bool,
     connected: bool,
@@ -2032,17 +2812,13 @@ fn notif_button_flags(
             (false, false, t, t)
         }
         // «Запретить всем» can still be relaxed for one application through
-        // a per-object exception, which changes the rule: only a client that
-        // may manage rules gets the «Разрешить» action. Blacklisting an
-        // already-denied process needs no action.
+        // a per-object exception, which changes the rule: the action is
+        // available, with UAC elevation when the client cannot manage rules
+        // itself. Blacklisting an already-denied process needs no action.
         Some(FG_MODE_DENY_ALL) => (
-            can_manage,
+            true,
             false,
-            if can_manage {
-                ""
-            } else {
-                "Разрешение доступа по правилу «Запретить всем» требует прав администратора: служба не выдала этому клиенту права управления"
-            },
+            "",
             "Правило «Запретить всем» уже блокирует все процессы",
         ),
         Some(FG_MODE_ASK) if ask => (
@@ -2055,19 +2831,35 @@ fn notif_button_flags(
                 "Добавление в чёрный список требует прав администратора"
             },
         ),
-        Some(_) => {
+        Some(_) => (
+            true,
+            can_manage,
+            "",
             if can_manage {
-                (true, true, "", "")
+                ""
             } else {
-                (
-                    false,
-                    false,
-                    "Разрешение доступа по этому правилу требует прав администратора: служба не выдала этому клиенту права управления",
-                    "Изменение правил требует прав администратора",
-                )
-            }
-        }
+                "Изменение правил требует прав администратора"
+            },
+        ),
     }
+}
+
+/// True when the «Разрешить» action is available but changes protection rules
+/// and therefore needs administrator rights that this client lacks
+/// (`!can_manage`). Such clicks show the UAC shield and run through the
+/// elevated `--apply-notif-action` helper. An "ask user" prompt (mode 4)
+/// answered by its own confirmation stays a direct, non-elevated action.
+fn notif_allow_needs_admin(
+    can_manage: bool,
+    connected: bool,
+    process: &str,
+    rule_mode: Option<u32>,
+    ask: bool,
+) -> bool {
+    if can_manage || !connected || process.trim().is_empty() || rule_mode.is_none() {
+        return false;
+    }
+    !(ask && rule_mode == Some(FG_MODE_ASK))
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -2303,15 +3095,58 @@ fn notif_stack_height(heights: &[f32], count: usize) -> f32 {
     heights[..count].iter().sum::<f32>() + NOTIF_GAP * count.saturating_sub(1) as f32
 }
 
+/// Elapsed milliseconds between two 32-bit tick counts (`GetTickCount` /
+/// `LASTINPUTINFO::dwTime`), tolerant of the 49-day `u32` wraparound.
+fn input_idle_ms(last_input_tick: u32, now_tick: u32) -> u64 {
+    now_tick.wrapping_sub(last_input_tick) as u64
+}
+
+/// The notification auto-close countdown pauses while the pointer is over the
+/// notification window (`hovered`) or while the user has been idle for at
+/// least [`NOTIF_IDLE_PAUSE_MS`]: a user who stepped away for a short while
+/// must still see the card when they return.
+fn notif_countdown_paused(hovered: bool, idle_ms: u64) -> bool {
+    hovered || idle_ms >= NOTIF_IDLE_PAUSE_MS
+}
+
+/// Milliseconds since the last keyboard or mouse input in this session
+/// (Win32 `GetLastInputInfo`). Returns 0 when the API is unavailable, so a
+/// failure never freezes the auto-close countdown.
+fn current_input_idle_ms() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a valid LASTINPUTINFO with `cbSize` set; the call only
+    // writes the tick of the last input event into it.
+    let ok = unsafe { GetLastInputInfo(&mut info) };
+    if ok == 0 {
+        return 0;
+    }
+    // SAFETY: `GetTickCount` has no preconditions and cannot fail.
+    let now = unsafe { GetTickCount() };
+    input_idle_ms(info.dwTime, now)
+}
+
 /// Advances the on-screen lifetime of the notification queue.
 ///
 /// Plain-denial cards count towards their automatic close only while they are
-/// actually visible in the notification window (`index < visible_count` and
-/// not sliding out). Cards waiting in the queue keep their remaining lifetime
-/// untouched, so they are never closed unseen; a card that is pushed out of
-/// the visible stack (for example when the bottom card grows) pauses its
-/// timer and resumes when it is shown again.
-fn advance_notif_visibility(notifs: &mut [NotifItem], visible_count: usize, now: Instant) {
+/// actually visible in the notification window (`index < visible_count`, not
+/// sliding out) and the countdown is not paused (`paused`: pointer over the
+/// card or the user is idle). Pausing folds the time elapsed up to the pause
+/// into `visible_for` and clears `visible_since`; the countdown resumes from
+/// exactly that remainder once the pause ends. Cards waiting in the queue keep
+/// their remaining lifetime untouched, so they are never closed unseen; a card
+/// that is pushed out of the visible stack (for example when the bottom card
+/// grows) pauses its timer and resumes when it is shown again.
+fn advance_notif_visibility(
+    notifs: &mut [NotifItem],
+    visible_count: usize,
+    now: Instant,
+    paused: bool,
+) {
     let lifetime = Duration::from_secs(NOTIF_AUTO_CLOSE_SECS);
     for (i, n) in notifs.iter_mut().enumerate() {
         if n.kind != NotifKind::Denied || n.leaving.is_some() {
@@ -2320,7 +3155,7 @@ fn advance_notif_visibility(notifs: &mut [NotifItem], visible_count: usize, now:
             }
             continue;
         }
-        if i < visible_count {
+        if i < visible_count && !paused {
             let since = *n.visible_since.get_or_insert(now);
             let elapsed = n.visible_for + now.saturating_duration_since(since);
             if elapsed >= lifetime {
@@ -2331,6 +3166,8 @@ fn advance_notif_visibility(notifs: &mut [NotifItem], visible_count: usize, now:
                 n.remaining_secs = notif_remaining_secs(elapsed);
             }
         } else {
+            // Hidden in the queue or paused: keep only the lifetime already
+            // accrued before this instant, never expiring while paused.
             if let Some(since) = n.visible_since.take() {
                 n.visible_for += now.saturating_duration_since(since);
             }
@@ -2427,7 +3264,7 @@ fn draw_notification_card(
         ui.set_clip_rect(inner);
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
 
-        // ---- top row: verdict tag, application, time, close
+        // ---- top row: verdict tag, time, close
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 7.0;
             if ask {
@@ -2435,20 +3272,6 @@ fn draw_notification_card(
             } else {
                 badge(ui, "Запрещено", col_vermilion_deep(), col_vermilion_pale());
             }
-            let app_name = if item.process.trim().is_empty() {
-                "Системный запрос".to_string()
-            } else {
-                proc_short(&item.process)
-            };
-            ui.add_sized(
-                [ui.available_width() - 96.0, 16.0],
-                egui::Label::new(
-                    RichText::new(&app_name)
-                        .font(mono_font(10.0))
-                        .color(col_muted()),
-                )
-                .truncate(),
-            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let close = egui::Button::new(RichText::new("✕").size(10.5).color(col_muted()))
@@ -2470,17 +3293,49 @@ fn draw_notification_card(
         });
         ui.add_space(4.0);
 
-        // ---- title block: display verdict + one-line reason
+        // ---- verdict header: large application icon right beside the display
+        // title, with the application name and PID directly under the title.
+        // The icon used to sit in a separate 26 px row below the title; it now
+        // anchors the verdict itself without changing the card height.
         let title = if ask {
             "Запрос доступа"
         } else {
             "Доступ запрещён"
         };
-        ui.label(
-            RichText::new(title)
-                .font(display_font(15.5))
-                .color(if ask { col_ink() } else { col_vermilion_deep() }),
-        );
+        let app_line = if item.process.trim().is_empty() {
+            format!("Процесс не определён  ·  PID {}", item.pid)
+        } else {
+            format!("{}  ·  PID {}", proc_short(&item.process), item.pid)
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            draw_exe_icon(ui, icons, &item.process, 42.0);
+            let w = ui.available_width().max(80.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add_sized(
+                    [w, 24.0],
+                    egui::Label::new(
+                        RichText::new(title)
+                            .font(display_font(17.5))
+                            .color(if ask { col_ink() } else { col_vermilion_deep() }),
+                    )
+                    .truncate(),
+                );
+                ui.add_sized(
+                    [w, 16.0],
+                    egui::Label::new(
+                        RichText::new(&app_line)
+                            .font(mono_font(10.5))
+                            .color(col_ink()),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+        ui.add_space(5.0);
+
+        // ---- reason and rule reference
         let subtitle = if ask {
             "Приложение запрашивает доступ к защищённым объектам. Отметьте объекты, которые можно открыть."
         } else {
@@ -2522,28 +3377,6 @@ fn draw_notification_card(
             )
             .truncate(),
         );
-        ui.add_space(4.0);
-
-        // ---- application: icon, name, PID and user
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            draw_exe_icon(ui, icons, &item.process, 26.0);
-            let who = if item.process.trim().is_empty() {
-                format!("Процесс не определён · PID {}", item.pid)
-            } else {
-                format!("{}  ·  PID {}", proc_short(&item.process), item.pid)
-            };
-            let w = ui.available_width().max(90.0);
-            ui.add_sized(
-                [w, 18.0],
-                egui::Label::new(
-                    RichText::new(who)
-                        .font(mono_font(10.5))
-                        .color(col_ink()),
-                )
-                .truncate(),
-            );
-        });
         ui.add_space(5.0);
 
         // ---- protected objects with checkboxes (hairline ledger list)
@@ -2755,16 +3588,20 @@ fn draw_notification_card(
         // ---- actions: allow checked objects, keep blocked, blacklist
         let (allow_ok, deny_ok, _, _) =
             notif_button_flags(can_manage, connected, &item.process, item.rule_mode, ask);
-        // Allowing a plain denial changes the rule and only the service can
-        // authorize that. Mark the button with the Windows UAC shield when the
-        // client is read-only, so the requirement is visible at a glance on
-        // the disabled button. A client with `can_manage` (including a
-        // non-elevated administrator client) acts directly, without a shield.
-        let admin_allow = !ask
-            && !can_manage
-            && connected
-            && !item.process.trim().is_empty()
-            && item.rule_mode.is_some();
+        // Allowing a plain denial changes the rule and needs administrator
+        // rights. A client without `can_manage` still gets an enabled button,
+        // marked with the Windows UAC shield: clicking it starts the elevated
+        // `--apply-notif-action` helper (UAC prompt). A client with
+        // `can_manage` (including a non-elevated administrator client) acts
+        // directly, without a shield. Ask-mode prompts are answered directly.
+        let admin_allow = allow_ok
+            && notif_allow_needs_admin(
+                can_manage,
+                connected,
+                &item.process,
+                item.rule_mode,
+                ask,
+            );
         let shield_tex = if admin_allow {
             shield_texture(icons, ui.ctx())
         } else {
@@ -2818,7 +3655,7 @@ fn draw_notification_card(
             let base = if can_manage {
                 format!("Закроется через {left} с")
             } else {
-                format!("Закроется через {left} с · разрешить доступ может администратор")
+                format!("Закроется через {left} с · разрешить может администратор (UAC)")
             };
             format!("{base}{queue_suffix}")
         };
@@ -2856,6 +3693,19 @@ struct FileGuardApp {
     notif_last_h: Option<f32>,
     exe_icons: HashMap<String, Option<egui::TextureHandle>>,
     notif_view: Arc<Mutex<NotifView>>,
+    /// Elevated `--apply-notif-action` helper in flight, if any (started by
+    /// «Разрешить» on a blocked card when this client lacks `can_manage`).
+    notif_elevated: Option<ElevatedNotifAction>,
+    /// Notifications that left the window without a user decision (auto-closed
+    /// denials, cards dismissed with «Закрыть»). Newest first, capped.
+    missed: Vec<NotifItem>,
+    /// Whether the full missed-notification list modal is open.
+    missed_open: bool,
+    /// Missed item to scroll to when the modal opens from «Подробнее».
+    missed_focus: Option<u64>,
+    /// Asynchronous Allow/Blacklist commands started from the missed list:
+    /// op number -> missed item uid. Success removes the item.
+    missed_ops: HashMap<u64, u64>,
     /// Notification-area icon (system tray): restore the main window, open
     /// settings and show protection status plus the latest journal entries.
     tray: Option<tray::Tray>,
@@ -2986,6 +3836,11 @@ impl FileGuardApp {
             notif_last_h: None,
             exe_icons: HashMap::new(),
             notif_view: Arc::new(Mutex::new(NotifView::new())),
+            notif_elevated: None,
+            missed: Vec::new(),
+            missed_open: false,
+            missed_focus: None,
+            missed_ops: HashMap::new(),
             tray,
             hwnd: main_hwnd,
             dwm_maximized: Some(false),
@@ -3187,15 +4042,16 @@ impl FileGuardApp {
                     Stroke::new(1.0, col_titlebar_line()),
                 );
 
-                // Left: emblem (20 px) + "FileGuard" + muted subtitle.
+                // Left: emblem (26 px) + "FileGuard" + muted subtitle.
+                let emblem = 26.0;
                 let logo = Rect::from_min_size(
-                    egui::pos2(full.left() + 12.0, full.center().y - 10.0),
-                    egui::vec2(20.0, 20.0),
+                    egui::pos2(full.left() + 12.0, full.center().y - emblem / 2.0),
+                    egui::vec2(emblem, emblem),
                 );
                 draw_logo_at(&painter, logo);
                 let name_galley =
-                    painter.layout_no_wrap("FileGuard".to_owned(), display_font(13.5), col_ink());
-                let name_pos = egui::pos2(logo.right() + 8.0, full.center().y);
+                    painter.layout_no_wrap("FileGuard".to_owned(), display_font(14.0), col_ink());
+                let name_pos = egui::pos2(logo.right() + 9.0, full.center().y);
                 let name_w = name_galley.size().x;
                 painter.galley(
                     egui::pos2(name_pos.x, name_pos.y - name_galley.size().y / 2.0),
@@ -3203,7 +4059,7 @@ impl FileGuardApp {
                     col_ink(),
                 );
                 painter.text(
-                    egui::pos2(name_pos.x + name_w + 9.0, full.center().y),
+                    egui::pos2(name_pos.x + name_w + 10.0, full.center().y),
                     Align2::LEFT_CENTER,
                     "ЗАЩИТА ФАЙЛОВ",
                     mono_font(9.0),
@@ -3298,6 +4154,14 @@ impl FileGuardApp {
                     String::new()
                 }
             });
+            // An Allow/Blacklist action started from the missed list: remove
+            // the item only after the service confirms success. On failure it
+            // stays in the list (and the error banner explains why).
+            if let Some(uid) = self.missed_ops.remove(&r.op) {
+                if r.ok {
+                    self.remove_missed(uid);
+                }
+            }
             let mut handled = false;
             let mut close_editor = false;
             if let Some(ed) = self.editor.as_mut() {
@@ -3406,6 +4270,23 @@ impl FileGuardApp {
             idx += 1;
         }
 
+        // Missed notifications follow the same truth as the notification
+        // stack: a rule can be renamed/removed, and an "ask user" prompt that
+        // is no longer pending cannot be answered any more. Denied items stay
+        // until the user dismisses them or a rule change removes them.
+        if s.connected {
+            for m in &mut self.missed {
+                match rules.iter().find(|r| r.id == m.rule_id) {
+                    Some(r) => {
+                        m.rule_name = r.name.clone();
+                        m.rule_mode = Some(r.mode);
+                    }
+                    None => m.rule_mode = None,
+                }
+            }
+        }
+        prune_missed_ask(&mut self.missed, &pending_ids);
+
         self.snap = s;
         self.resolve_rule_edit();
     }
@@ -3513,7 +4394,8 @@ impl FileGuardApp {
                 .position(|n| n.kind == NotifKind::Denied && n.leaving.is_none())
             {
                 if pos > 0 {
-                    self.notifs.remove(pos);
+                    let dropped = self.notifs.remove(pos);
+                    record_missed(&mut self.missed, dropped, &mut self.notif_uid);
                 } else {
                     return false;
                 }
@@ -3556,6 +4438,7 @@ impl FileGuardApp {
             visible_since: None,
             remaining_secs: NOTIF_AUTO_CLOSE_SECS as u32,
             leaving: None,
+            resolved: false,
         });
         true
     }
@@ -3576,14 +4459,34 @@ impl FileGuardApp {
                 // allowed and the confirmation is acknowledged. This works
                 // for an unprivileged user on "ask user" rules; the service
                 // checks that the path really was requested by this prompt.
-                let op = self.begin_op("Доступ к выбранному объекту разрешён");
-                self.send(Command::AllowPaths {
-                    op,
-                    rule_id: ev.rule_id,
-                    process: ev.process.clone(),
-                    paths: vec![ev.path.clone()],
-                    ack_ids: vec![ev.id],
-                });
+                // Any other pending row changes a rule and needs the elevated
+                // helper (with UAC) when this client lacks management rights.
+                let ack_ids = vec![ev.id];
+                let success = "Доступ к выбранному объекту разрешён";
+                if notif_allow_needs_admin(
+                    self.can_manage(),
+                    self.snap.connected,
+                    &ev.process,
+                    mode,
+                    true,
+                ) {
+                    let req = NotifActionRequest::AllowPaths {
+                        rule_id: ev.rule_id,
+                        process: ev.process.clone(),
+                        paths: vec![ev.path.clone()],
+                        ack_ids,
+                    };
+                    let _ = self.start_elevated_notif_action(req, None, success);
+                } else {
+                    let op = self.begin_op(success);
+                    self.send(Command::AllowPaths {
+                        op,
+                        rule_id: ev.rule_id,
+                        process: ev.process.clone(),
+                        paths: vec![ev.path.clone()],
+                        ack_ids,
+                    });
+                }
             }
             NotifAction::Blacklist if deny_ok => {
                 let op = self.begin_op("Приложение добавлено в чёрный список");
@@ -3601,8 +4504,90 @@ impl FileGuardApp {
         }
     }
 
-    /// Applies an action chosen in a notification card.
-    fn apply_notif_action(&mut self, item: &NotifItem, action: NotifAction) {
+    /// Starts the elevated `--apply-notif-action` helper for `req`. Returns
+    /// `true` when the helper was launched. If another elevated action is
+    /// still in flight or UAC was cancelled/unavailable, a message is put on
+    /// the action banner and the card stays on screen for a retry.
+    fn start_elevated_notif_action(
+        &mut self,
+        req: NotifActionRequest,
+        card_uid: Option<u64>,
+        success_msg: &str,
+    ) -> bool {
+        if self.notif_elevated.is_some() {
+            self.note(
+                false,
+                "Дождитесь завершения предыдущего действия администратора",
+            );
+            return false;
+        }
+        match launch_notif_action_elevated(&req, card_uid, success_msg) {
+            Ok(pending) => {
+                self.notif_elevated = Some(pending);
+                true
+            }
+            Err(e) => {
+                self.note(false, e);
+                false
+            }
+        }
+    }
+
+    /// Polls the result file of the elevated `--apply-notif-action` helper
+    /// (non-blocking). `ok` marks the originating notification card as
+    /// leaving (or removes the originating missed-list item) and shows the
+    /// success banner (acknowledged confirmation ids are resolved by the
+    /// helper itself); `err:<message>` and a three-minute timeout keep the
+    /// card/item on screen and show the error in the banner.
+    fn poll_elevated_notif_action(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.notif_elevated.as_ref() else {
+            return;
+        };
+        let result = match std::fs::read_to_string(&pending.result_path) {
+            Ok(text) if !text.trim().is_empty() => Some(parse_helper_result(&text)),
+            _ if pending.started.elapsed() > Duration::from_secs(180) => Some(Err(
+                "действие не выполнено: подтверждение UAC было отменено или служба не ответила"
+                    .to_string(),
+            )),
+            _ => None,
+        };
+        let Some(result) = result else {
+            return;
+        };
+        let Some(pending) = self.notif_elevated.take() else {
+            return;
+        };
+        let _ = std::fs::remove_file(&pending.request_path);
+        let _ = std::fs::remove_file(&pending.result_path);
+        match result {
+            Ok(()) => {
+                let now = Instant::now();
+                if let Some(uid) = pending.card_uid {
+                    if let Some(n) = self
+                        .notifs
+                        .iter_mut()
+                        .find(|n| n.uid == uid && n.leaving.is_none())
+                    {
+                        n.leaving = Some(now);
+                        n.resolved = true;
+                    }
+                    // The action may have been started from the missed list
+                    // instead of a live card; either way success removes it.
+                    self.remove_missed(uid);
+                }
+                self.note(true, pending.success_msg);
+            }
+            Err(msg) => self.note(false, format!("Ошибка: {msg}")),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Applies an action chosen in a notification card or in the missed list.
+    /// The service IPC (including the elevated helper for plain denials) is
+    /// shared by both sources; the returned [`NotifOutcome`] tells the caller
+    /// whether the card should leave, whether the missed item must wait for an
+    /// op result, or whether nothing happened.
+    fn apply_notif_action(&mut self, item: &NotifItem, action: NotifAction) -> NotifOutcome {
         let ask = item.kind == NotifKind::Ask;
         let (allow_ok, deny_ok, _, _) = notif_button_flags(
             self.can_manage(),
@@ -3615,7 +4600,7 @@ impl FileGuardApp {
             NotifAction::AllowPaths if allow_ok => {
                 let paths = item.checked_paths();
                 if paths.is_empty() {
-                    return;
+                    return NotifOutcome::Ignored;
                 }
                 let ack_ids = if item.kind == NotifKind::Ask {
                     item.event_ids.clone()
@@ -3630,6 +4615,28 @@ impl FileGuardApp {
                 } else {
                     "Доступ к отмеченным объектам разрешён"
                 };
+                if notif_allow_needs_admin(
+                    self.can_manage(),
+                    self.snap.connected,
+                    &item.process,
+                    item.rule_mode,
+                    ask,
+                ) {
+                    // Plain denials carry no ack ids (the service rejects an
+                    // ack for non-ask prompts); the elevated helper applies
+                    // the rule change and UAC grants the missing rights.
+                    let req = NotifActionRequest::AllowPaths {
+                        rule_id: item.rule_id,
+                        process: item.process.clone(),
+                        paths,
+                        ack_ids,
+                    };
+                    return if self.start_elevated_notif_action(req, Some(item.uid), msg) {
+                        NotifOutcome::PendingElevation
+                    } else {
+                        NotifOutcome::Ignored
+                    };
+                }
                 let op = self.begin_op(msg);
                 self.send(Command::AllowPaths {
                     op,
@@ -3638,6 +4645,7 @@ impl FileGuardApp {
                     paths,
                     ack_ids,
                 });
+                NotifOutcome::PendingOp(op)
             }
             NotifAction::Blacklist if deny_ok => {
                 let op = self.begin_op("Приложение добавлено в чёрный список");
@@ -3646,14 +4654,17 @@ impl FileGuardApp {
                     rule_id: item.rule_id,
                     process: item.process.clone(),
                 });
+                NotifOutcome::PendingOp(op)
             }
             NotifAction::KeepBlocked => {
                 if item.kind == NotifKind::Ask {
                     for id in &item.event_ids {
+                        self.muted_pending.remove(id);
                         let op = self.begin_op("Блокировка оставлена");
                         self.send(Command::AckConfirmation { op, id: *id });
                     }
                 }
+                NotifOutcome::Resolved
             }
             NotifAction::Close => {
                 if item.kind == NotifKind::Ask {
@@ -3661,8 +4672,37 @@ impl FileGuardApp {
                         self.muted_pending.insert(*id);
                     }
                 }
+                NotifOutcome::Dismissed
             }
-            _ => {}
+            _ => NotifOutcome::Ignored,
+        }
+    }
+
+    /// Removes one item from the missed list (and forgets any pending op
+    /// mapping for it). Used on success, on "Keep blocked" and after an
+    /// elevated helper confirms its action.
+    fn remove_missed(&mut self, uid: u64) {
+        drop_missed(&mut self.missed, uid);
+        self.missed_ops.retain(|_, u| *u != uid);
+    }
+
+    /// Applies an action chosen in the missed-notification list. The same
+    /// [`apply_notif_action`](Self::apply_notif_action) path builds the IPC
+    /// request and starts the elevated helper; here a normal Allow/Blacklist
+    /// op is remembered so the item is removed only on success, while local
+    /// dismissals remove it immediately.
+    fn apply_missed_action(&mut self, uid: u64, action: NotifAction) {
+        let Some(item) = self.missed.iter().find(|m| m.uid == uid).cloned() else {
+            return;
+        };
+        match self.apply_notif_action(&item, action) {
+            NotifOutcome::Resolved => self.remove_missed(uid),
+            NotifOutcome::PendingOp(op) => {
+                self.missed_ops.insert(op, uid);
+            }
+            NotifOutcome::PendingElevation
+            | NotifOutcome::Dismissed
+            | NotifOutcome::Ignored => {}
         }
     }
 
@@ -3745,10 +4785,12 @@ impl FileGuardApp {
     // =======================================================================
 
     fn top_bar(&mut self, root: &mut Ui) {
-        let snap = self.snap.clone();
+        let updated = self.snap.updated.clone();
         let shield = shield_texture(&mut self.exe_icons, root.ctx());
-        // Slim paper strip under the title bar: status tags on the left, the
-        // two window-level actions and the refresh stamp on the right.
+        // Slim paper strip under the title bar: the window-level actions and
+        // the refresh stamp, right-aligned. Connected/driver state is not
+        // repeated here as status chips anymore; it lives on the Overview page
+        // and in the notice banners of the central area.
         let panel = egui::Panel::top("fg_top")
             .resizable(false)
             .show_separator_line(false)
@@ -3761,49 +4803,6 @@ impl FileGuardApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
                     ui.set_min_height(26.0);
-                    let connected = snap.connected;
-                    if connected {
-                        badge_dot(
-                            ui,
-                            "Служба на связи",
-                            col_patina_deep(),
-                            col_patina_pale(),
-                            col_patina(),
-                        );
-                    } else {
-                        badge_dot(
-                            ui,
-                            "Нет связи со службой",
-                            col_vermilion_deep(),
-                            col_vermilion_pale(),
-                            col_vermilion(),
-                        );
-                    }
-                    if connected {
-                        if snap.overview.protection_enabled {
-                            badge(ui, "Защита включена", col_patina_deep(), col_patina_pale());
-                        } else {
-                            badge(ui, "Защита отключена", col_vermilion_deep(), col_vermilion_pale());
-                        }
-                        if snap.overview.driver.connected {
-                            badge(ui, "Драйвер активен", col_ink(), col_neutral_bg());
-                        } else {
-                            badge(ui, "Драйвер не подключён", col_vermilion_deep(), col_vermilion_pale());
-                        }
-                        if !snap.info.can_manage {
-                            badge(ui, "Только просмотр", col_amber(), col_amber_pale());
-                        }
-                    }
-                    let pending_n = snap.overview.pending.len();
-                    if pending_n > 0 {
-                        badge_dot(
-                            ui,
-                            &format!("Запросов: {pending_n}"),
-                            col_on_gold(),
-                            col_gold(),
-                            col_on_gold(),
-                        );
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
@@ -3816,7 +4815,7 @@ impl FileGuardApp {
                             self.open_editor_new(None);
                         }
                         if ui
-                            .add(ghost_button("Быстрое правило"))
+                            .add(secondary_button("Быстрое правило"))
                             .on_hover_text(
                                 "Пошаговый мастер: объект → уровень доступа → приложения → итог. Открывается без повышения прав; UAC — только при создании правила",
                             )
@@ -3833,7 +4832,7 @@ impl FileGuardApp {
                         {
                             self.open_settings_window();
                         }
-                        if let Some(t) = &snap.updated {
+                        if let Some(t) = &updated {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!("Обновлено {t}"))
@@ -3856,7 +4855,7 @@ impl FileGuardApp {
         let pending_n = snap.overview.pending.len();
         let panel = egui::Panel::left("fg_nav")
             .resizable(false)
-            .exact_size(214.0)
+            .exact_size(NAV_RAIL_W)
             .frame(
                 Frame::NONE
                     .fill(col_deep())
@@ -3877,7 +4876,7 @@ impl FileGuardApp {
                             let selected = self.page == page;
                             let id = egui::Id::unique(("fg_nav_item", page.title()));
                             let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 46.0),
+                                egui::vec2(ui.available_width(), NAV_ITEM_H),
                                 Sense::click(),
                             );
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -3925,24 +4924,44 @@ impl FileGuardApp {
                             }
                             let no_col = if selected { col_gold_deep() } else { col_faint() };
                             let title_col = if selected { col_ink() } else { col_text() };
+                            // Per-page vector icon: gold when the page is
+                            // active, muted grey at rest, darkening on hover.
+                            let icon_col = if selected {
+                                col_gold_deep()
+                            } else {
+                                mix_color(col_muted(), col_ink(), hover_t)
+                            };
+                            let icon_rect = Rect::from_min_size(
+                                egui::pos2(
+                                    rect.left() + NAV_ICON_X,
+                                    rect.center().y - NAV_ICON_SIZE / 2.0,
+                                ),
+                                egui::vec2(NAV_ICON_SIZE, NAV_ICON_SIZE),
+                            );
+                            page_icon(painter, icon_rect, page, icon_col);
                             painter.text(
-                                egui::pos2(rect.left() + 8.0, rect.top() + 9.0),
+                                egui::pos2(rect.left() + NAV_NUM_X, rect.top() + 9.0),
                                 Align2::LEFT_TOP,
                                 page_number_for_title(page.title()),
                                 mono_font(10.0),
                                 no_col,
                             );
-                            let text_x = rect.left() + 8.0 + 22.0 + 6.0;
-                            painter.text(
+                            let text_x = rect.left() + NAV_TEXT_X;
+                            // Keep an 8 px breathing gap before the rail edge
+                            // (and before the list scroll bar when it shows).
+                            let text_w = (rect.right() - 8.0 - text_x).max(8.0);
+                            paint_nav_line(
+                                painter,
                                 egui::pos2(text_x, rect.top() + 7.0),
-                                Align2::LEFT_TOP,
+                                text_w,
                                 page.title(),
                                 FontId::proportional(13.0),
                                 title_col,
                             );
-                            painter.text(
+                            paint_nav_line(
+                                painter,
                                 egui::pos2(text_x, rect.top() + 25.0),
-                                Align2::LEFT_TOP,
+                                text_w,
                                 page.hint(),
                                 FontId::proportional(10.5),
                                 col_faint(),
@@ -4138,6 +5157,9 @@ impl FileGuardApp {
             self.pending_card(ui);
             ui.add_space(10.0);
         }
+        if self.missed_card(ui) {
+            ui.add_space(10.0);
+        }
 
         ui.columns(4, |cols| {
             stat_card(
@@ -4255,7 +5277,7 @@ impl FileGuardApp {
                     self.open_editor_new(None);
                 }
                 if ui
-                    .add(ghost_button("Быстрое правило"))
+                    .add(secondary_button("Быстрое правило"))
                     .on_hover_text(
                         "Пошаговый мастер: объект → уровень доступа → приложения → итог",
                     )
@@ -4412,7 +5434,7 @@ impl FileGuardApp {
                     self.open_editor_new(None);
                 }
                 if ui
-                    .add(ghost_button("Быстрое правило"))
+                    .add(secondary_button("Быстрое правило"))
                     .on_hover_text(
                         "Пошаговый мастер: объект → уровень доступа → приложения → итог",
                     )
@@ -4568,7 +5590,7 @@ impl FileGuardApp {
                                                 ui,
                                                 &mut self.exe_icons,
                                                 &resolve_process_icon_path(p),
-                                                18.0,
+                                                22.0,
                                             );
                                             ui.label(RichText::new(p).size(12.5).color(col_text()));
                                             badge(ui, access, afg, abg);
@@ -4590,7 +5612,7 @@ impl FileGuardApp {
                                             ui,
                                             &mut self.exe_icons,
                                             &resolve_process_icon_path(p),
-                                            18.0,
+                                            22.0,
                                         );
                                         ui.label(RichText::new(p).size(12.5).color(col_text()));
                                         badge(ui, "Доступ запрещён", col_vermilion(), col_vermilion_pale());
@@ -4626,7 +5648,7 @@ impl FileGuardApp {
                                             ui,
                                             &mut self.exe_icons,
                                             &resolve_process_icon_path(proc_name),
-                                            18.0,
+                                            22.0,
                                         );
                                         ui.label(RichText::new(proc_name).size(12.5).color(col_text()));
                                         badge(ui, "Доступ разрешён", col_patina(), col_patina_pale());
@@ -5889,6 +6911,18 @@ impl FileGuardApp {
             mode,
             true,
         );
+        let allow_shield = if allow_ok
+            && notif_allow_needs_admin(
+                self.can_manage(),
+                self.snap.connected,
+                &ev.process,
+                mode,
+                true,
+            ) {
+            shield_texture(&mut self.exe_icons, ui.ctx())
+        } else {
+            None
+        };
         let mut action: Option<NotifAction> = None;
         Frame::NONE
             .fill(col_panel())
@@ -5918,7 +6952,14 @@ impl FileGuardApp {
                     );
                     if !stack_buttons {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            action = pending_buttons(ui, allow_ok, deny_ok, allow_tip, deny_tip);
+                            action = pending_buttons(
+                                ui,
+                                allow_ok,
+                                deny_ok,
+                                allow_tip,
+                                deny_tip,
+                                allow_shield.as_ref(),
+                            );
                         });
                     }
                 });
@@ -5927,7 +6968,14 @@ impl FileGuardApp {
                     // instead of overlapping the application name and badge.
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            action = pending_buttons(ui, allow_ok, deny_ok, allow_tip, deny_tip);
+                            action = pending_buttons(
+                                ui,
+                                allow_ok,
+                                deny_ok,
+                                allow_tip,
+                                deny_tip,
+                                allow_shield.as_ref(),
+                            );
                         });
                     });
                 }
@@ -5993,6 +7041,441 @@ impl FileGuardApp {
         action
     }
 
+    /// Compact «Пропущенные уведомления» card on the Overview. Shows at most
+    /// [`MISSED_COMPACT_ROWS`] latest items that left the notification window
+    /// without a user decision (auto-closed denials, dismissed cards) with the
+    /// same Allow / Keep blocked / Blacklist actions. When there are more, a
+    /// button opens the full scrollable list modal; «Подробнее» opens it too.
+    fn missed_card(&mut self, ui: &mut Ui) -> bool {
+        let pending_ids: HashSet<i64> = self.snap.overview.pending.iter().map(|e| e.id).collect();
+        let visible: Vec<NotifItem> = visible_missed(&self.missed, &pending_ids)
+            .into_iter()
+            .cloned()
+            .collect();
+        if visible.is_empty() {
+            return false;
+        }
+        let total = visible.len();
+        let can_manage = self.can_manage();
+        let connected = self.snap.connected;
+        let elevated_busy = self.notif_elevated.is_some();
+        let pending_ops = self.missed_ops.clone();
+        let shield = shield_texture(&mut self.exe_icons, ui.ctx());
+        let icons = &mut self.exe_icons;
+        let mut actions: Vec<(u64, NotifAction)> = Vec::new();
+        let mut open_list = false;
+        let mut focus: Option<u64> = None;
+        Frame::NONE
+            .fill(col_card())
+            .stroke(Stroke::new(1.0, col_border()))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    badge(
+                        ui,
+                        "Без решения",
+                        col_vermilion_deep(),
+                        col_vermilion_pale(),
+                    );
+                    ui.label(
+                        RichText::new("Пропущенные уведомления")
+                            .font(display_font(15.5))
+                            .color(col_ink()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if total > MISSED_COMPACT_ROWS
+                            && ui
+                                .add(ghost_button(&format!("Все пропущенные ({total})")))
+                                .clicked()
+                        {
+                            open_list = true;
+                        }
+                        if elevated_busy {
+                            ui.label(
+                                RichText::new("Ожидание подтверждения администратора…")
+                                    .size(10.5)
+                                    .color(col_amber()),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Не успели решить — можно сделать это сейчас")
+                                    .size(11.0)
+                                    .color(col_muted()),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                for item in visible.iter().take(MISSED_COMPACT_ROWS) {
+                    let ask = item.kind == NotifKind::Ask;
+                    let (allow_ok, deny_ok, allow_tip, deny_tip) = notif_button_flags(
+                        can_manage,
+                        connected,
+                        &item.process,
+                        item.rule_mode,
+                        ask,
+                    );
+                    let needs_admin = allow_ok
+                        && notif_allow_needs_admin(
+                            can_manage,
+                            connected,
+                            &item.process,
+                            item.rule_mode,
+                            ask,
+                        );
+                    let item_shield = if needs_admin { shield.clone() } else { None };
+                    let busy = elevated_busy || pending_ops.values().any(|u| *u == item.uid);
+                    let keep_ok = !ask || connected;
+                    let mut more_clicked = false;
+                    Frame::NONE
+                        .fill(col_panel())
+                        .stroke(Stroke::new(1.0, col_border()))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let stack = ui.available_width() < 820.0;
+                            if stack {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    draw_exe_icon(ui, icons, &item.process, 38.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(ui.available_width().max(160.0));
+                                        more_clicked |= missed_item_text(ui, item, true);
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if let Some(a) = missed_action_buttons(
+                                            ui,
+                                            item,
+                                            allow_ok,
+                                            deny_ok,
+                                            keep_ok,
+                                            allow_tip,
+                                            deny_tip,
+                                            item_shield.as_ref(),
+                                            busy,
+                                        ) {
+                                            actions.push((item.uid, a));
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    draw_exe_icon(ui, icons, &item.process, 38.0);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if let Some(a) = missed_action_buttons(
+                                            ui,
+                                            item,
+                                            allow_ok,
+                                            deny_ok,
+                                            keep_ok,
+                                            allow_tip,
+                                            deny_tip,
+                                            item_shield.as_ref(),
+                                            busy,
+                                        ) {
+                                            actions.push((item.uid, a));
+                                        }
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(ui.available_width().max(160.0));
+                                                more_clicked |= missed_item_text(ui, item, true);
+                                            });
+                                        });
+                                    });
+                                });
+                            }
+                        });
+                    if more_clicked {
+                        focus = Some(item.uid);
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+        if open_list {
+            self.missed_open = true;
+        }
+        if let Some(uid) = focus {
+            self.missed_open = true;
+            self.missed_focus = Some(uid);
+        }
+        for (uid, action) in actions {
+            self.apply_missed_action(uid, action);
+        }
+        true
+    }
+
+    /// Full scrollable list of missed notifications («Все пропущенные» /
+    /// «Подробнее» on the Overview). Each item repeats the notification card's
+    /// decision buttons and, unlike the compact row, its object checkboxes so
+    /// Allow can be limited to selected paths. Actions are disabled while the
+    /// elevated helper or an async service command for the item is in flight.
+    fn show_missed_list(&mut self, ctx: &egui::Context) {
+        if !self.missed_open {
+            return;
+        }
+        let pending_ids: HashSet<i64> = self.snap.overview.pending.iter().map(|e| e.id).collect();
+        let total = visible_missed(&self.missed, &pending_ids).len();
+        let can_manage = self.can_manage();
+        let connected = self.snap.connected;
+        let elevated_busy = self.notif_elevated.is_some();
+        let pending_ops = self.missed_ops.clone();
+        let shield = shield_texture(&mut self.exe_icons, ctx);
+        let mut focus = self.missed_focus.take();
+        let mut actions: Vec<(u64, NotifAction)> = Vec::new();
+        let mut close = false;
+        let modal = {
+            let missed = &mut self.missed;
+            let icons = &mut self.exe_icons;
+            egui::Modal::new(egui::Id::unique("fg_missed_list"))
+                .frame(
+                    Frame::NONE
+                        .fill(col_card())
+                        .stroke(Stroke::new(1.0, col_edge()))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(700.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        badge(ui, "Без решения", col_vermilion_deep(), col_vermilion_pale());
+                        ui.label(
+                            RichText::new("Пропущенные уведомления")
+                                .font(display_font(17.5))
+                                .color(col_ink()),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let x = egui::Button::new(RichText::new("✕").size(12.0).color(col_muted()))
+                                .frame(false)
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(egui::vec2(22.0, 22.0));
+                            if ui.add(x).clicked() {
+                                close = true;
+                            }
+                            if total > 0 {
+                                badge(ui, &format!("{total}"), col_muted(), col_neutral_bg());
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Уведомления, которые закрылись или были пропущены без решения. Разрешение и чёрный список применяются к отмеченным объектам.",
+                        )
+                        .size(11.5)
+                        .color(col_muted()),
+                    );
+                    hairline(ui);
+                    ui.add_space(6.0);
+                    if total == 0 {
+                        ui.label(
+                            RichText::new("Пропущенных уведомлений нет")
+                                .size(12.5)
+                                .color(col_text()),
+                        );
+                        ui.add_space(8.0);
+                    } else {
+                        ScrollArea::vertical()
+                            .id_salt("fg_missed_list_scroll")
+                            .max_height(440.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                for item in missed
+                                    .iter_mut()
+                                    .filter(|m| !missed_hidden_by_pending(m, &pending_ids))
+                                {
+                                    let ask = item.kind == NotifKind::Ask;
+                                    let busy = elevated_busy
+                                        || pending_ops.values().any(|u| *u == item.uid);
+                                    let (allow_ok, deny_ok, allow_tip, deny_tip) =
+                                        notif_button_flags(
+                                            can_manage,
+                                            connected,
+                                            &item.process,
+                                            item.rule_mode,
+                                            ask,
+                                        );
+                                    let needs_admin = allow_ok
+                                        && notif_allow_needs_admin(
+                                            can_manage,
+                                            connected,
+                                            &item.process,
+                                            item.rule_mode,
+                                            ask,
+                                        );
+                                    let item_shield =
+                                        if needs_admin { shield.clone() } else { None };
+                                    let keep_ok = !ask || connected;
+                                    let inner = Frame::NONE
+                                        .fill(col_panel())
+                                        .stroke(Stroke::new(1.0, col_border()))
+                                        .corner_radius(CornerRadius::same(3))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 10.0;
+                                                draw_exe_icon(ui, icons, &item.process, 38.0);
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(ui.available_width().max(160.0));
+                                                    missed_item_text(ui, item, false);
+                                                });
+                                            });
+                                            ui.add_space(5.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "ОБЪЕКТЫ ({})",
+                                                        item.entries.len()
+                                                    ))
+                                                    .font(mono_font(9.0))
+                                                    .color(col_faint()),
+                                                );
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    let clear = ui
+                                                        .add_enabled(
+                                                            !busy,
+                                                            egui::Label::new(
+                                                                RichText::new("Снять")
+                                                                    .size(10.5)
+                                                                    .color(col_patina_deep()),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                                    if clear.clicked() {
+                                                        for e in item.entries.iter_mut() {
+                                                            e.checked = false;
+                                                        }
+                                                    }
+                                                    let all = ui
+                                                        .add_enabled(
+                                                            !busy,
+                                                            egui::Label::new(
+                                                                RichText::new("Все")
+                                                                    .size(10.5)
+                                                                    .color(col_patina_deep()),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                                    if all.clicked() {
+                                                        for e in item.entries.iter_mut() {
+                                                            e.checked = true;
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                            ScrollArea::vertical()
+                                                .id_salt(("fg_missed_entries", item.uid))
+                                                .max_height(MISSED_ENTRIES_MAX_H)
+                                                .min_scrolled_height(0.0)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                                    let w = ui.available_width();
+                                                    for e in item.entries.iter_mut() {
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_enabled(
+                                                                !busy,
+                                                                egui::Checkbox::new(
+                                                                    &mut e.checked,
+                                                                    "",
+                                                                ),
+                                                            );
+                                                            let path_w = (w - 150.0).max(80.0);
+                                                            let r = ui.add_sized(
+                                                                [path_w, 16.0],
+                                                                egui::Label::new(
+                                                                    RichText::new(&e.path)
+                                                                        .font(mono_font(11.0))
+                                                                        .color(if e.checked {
+                                                                            col_ink()
+                                                                        } else {
+                                                                            col_muted()
+                                                                        }),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                            let _ = r.on_hover_text(&e.path);
+                                                            ui.label(
+                                                                RichText::new(short_op_name(e.operation))
+                                                                    .size(10.0)
+                                                                    .color(col_faint()),
+                                                            );
+                                                            if e.count > 1 {
+                                                                ui.label(
+                                                                    RichText::new(format!("×{}", e.count))
+                                                                        .font(mono_font(10.0))
+                                                                        .color(col_muted()),
+                                                                );
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                if busy {
+                                                    ui.label(
+                                                        RichText::new("Ожидание подтверждения…")
+                                                            .size(10.5)
+                                                            .color(col_muted()),
+                                                    );
+                                                }
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if let Some(a) = missed_action_buttons(
+                                                        ui,
+                                                        item,
+                                                        allow_ok,
+                                                        deny_ok,
+                                                        keep_ok,
+                                                        allow_tip,
+                                                        deny_tip,
+                                                        item_shield.as_ref(),
+                                                        busy,
+                                                    ) {
+                                                        actions.push((item.uid, a));
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    if focus == Some(item.uid) {
+                                        ui.scroll_to_rect(inner.response.rect, Some(Align::Center));
+                                        focus = None;
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            });
+                    }
+                    hairline(ui);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(ghost_button("Закрыть")).clicked() {
+                            close = true;
+                        }
+                    });
+                })
+        };
+        if modal.should_close() || close {
+            self.missed_open = false;
+        }
+        // Focus is a one-shot scroll request for the frame that opened the
+        // modal; do not keep it for later frames.
+        self.missed_focus = None;
+        for (uid, action) in actions {
+            self.apply_missed_action(uid, action);
+        }
+    }
+
     /// Frameless, always-on-top notification window at the bottom-right of
     /// the work area. It shows a stack (bottom-to-top) of cards: each card is
     /// one application/rule decision with a checkbox list of the protected
@@ -6008,6 +7491,7 @@ impl FileGuardApp {
     /// render pass, so the main window's font atlas and textures are never
     /// touched re-entrantly (an immediate viewport corrupted them).
     fn show_notification_window(&mut self, ctx: &egui::Context) {
+        self.poll_elevated_notif_action(ctx);
         let now = Instant::now();
         let vp_id = egui::ViewportId::from_hash_of("fg_notification");
 
@@ -6050,16 +7534,38 @@ impl FileGuardApp {
                 .position(|n| n.uid == uid && n.leaving.is_none())
             {
                 let item = self.notifs[pos].clone();
-                self.apply_notif_action(&item, act);
-                self.notifs[pos].leaving = Some(now);
+                match self.apply_notif_action(&item, act) {
+                    NotifOutcome::Resolved | NotifOutcome::PendingOp(_) => {
+                        self.notifs[pos].leaving = Some(now);
+                        self.notifs[pos].resolved = true;
+                    }
+                    NotifOutcome::Dismissed => {
+                        // Closed without a decision: slides out and then lands
+                        // in the missed list.
+                        self.notifs[pos].leaving = Some(now);
+                    }
+                    NotifOutcome::PendingElevation | NotifOutcome::Ignored => {}
+                }
                 ctx.request_repaint();
             }
         }
 
-        // 2. Finish card slide-out animations.
-        self.notifs.retain(|n| {
-            !matches!(n.leaving, Some(t) if now.saturating_duration_since(t) >= Duration::from_secs_f32(LEAVE_SECS))
-        });
+        // 2. Finish card slide-out animations. A card that leaves without a
+        //    successful user decision (auto-closed denial or «Закрыть») is
+        //    recorded in the missed-notification list; resolved cards are not.
+        let mut idx = 0;
+        while idx < self.notifs.len() {
+            let expired = matches!(
+                self.notifs[idx].leaving,
+                Some(t) if now.saturating_duration_since(t) >= Duration::from_secs_f32(LEAVE_SECS)
+            );
+            if expired {
+                let item = self.notifs.remove(idx);
+                record_missed(&mut self.missed, item, &mut self.notif_uid);
+            } else {
+                idx += 1;
+            }
+        }
 
         // 3. Work area and visible stack. Cards are bottom-anchored: the first
         //    queue item sits in the bottom-right corner, additional cards are
@@ -6094,9 +7600,18 @@ impl FileGuardApp {
         //    over they start the same short slide-out as a clicked card and
         //    are removed after `LEAVE_SECS`. Queued cards and cards pushed
         //    out of the visible stack are paused, so hidden notifications
-        //    never expire unseen. Ask cards never expire on their own: they
-        //    stay until the user decides or the prompt is resolved elsewhere.
-        advance_notif_visibility(&mut self.notifs, visible_count, now);
+        //    never expire unseen. The countdown also pauses while the pointer
+        //    is over the notification window/card (reported by the deferred
+        //    viewport) or while the user is idle at the PC (Win32 last-input
+        //    time), and resumes from the exact remainder when they return.
+        //    Ask cards never expire on their own: they stay until the user
+        //    decides or the prompt is resolved elsewhere.
+        let hovered = {
+            let v = self.notif_view.lock().unwrap_or_else(|e| e.into_inner());
+            v.hovered
+        };
+        let paused = notif_countdown_paused(hovered, current_input_idle_ms());
+        advance_notif_visibility(&mut self.notifs, visible_count, now, paused);
 
         let visible_cards: Vec<NotifItem> = self.notifs[..visible_count].to_vec();
         let waiting = self.notifs.len().saturating_sub(visible_count);
@@ -6109,6 +7624,7 @@ impl FileGuardApp {
             v.shared.total_h = 0.0;
             v.actions.clear();
             v.toggles.clear();
+            v.hovered = false;
             self.notif_enter = None;
             self.notif_last_x = None;
             self.notif_last_h = None;
@@ -6193,18 +7709,20 @@ impl FileGuardApp {
         ctx.show_viewport_deferred(vp_id, builder, move |ui, _class| {
             let mut view = state.lock().unwrap_or_else(|e| e.into_inner());
             if view.shared.cards.is_empty() {
+                view.hovered = false;
                 drop(view);
                 return;
             }
-            // Hovering the window does not pause auto-close (the countdown
-            // below always runs), but leave the root in charge of click and
-            // checkbox feedback.
+            // Pointer hover pauses the auto-close countdown in the root
+            // viewport; hover changes repaint the root immediately. The root
+            // stays in charge of click and checkbox feedback.
             let mut root_dirty = false;
             let NotifView {
                 shared,
                 icons,
                 actions,
                 toggles,
+                hovered,
             } = &mut *view;
             let total_h = shared.total_h;
             let waiting = shared.waiting;
@@ -6213,6 +7731,15 @@ impl FileGuardApp {
             let cards = &mut shared.cards;
             let now_cb = Instant::now();
             let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(NOTIF_W, total_h));
+            // Hovering anywhere over the card stack (viewport bounds) pauses
+            // the countdown until the pointer leaves or the user comes back.
+            let hovered_now = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos().map_or(false, |p| clip.contains(p)));
+            if *hovered != hovered_now {
+                *hovered = hovered_now;
+                root_dirty = true;
+            }
             egui::CentralPanel::default()
                 .frame(
                     Frame::NONE
@@ -6299,13 +7826,22 @@ impl FileGuardApp {
         //    is animating; publish fresh data to the child when it changed.
         //    Plain denials also need a periodic repaint so their visible
         //    countdown ticks and the card closes on time (without spinning at
-        //    the full frame rate while a card just sits there).
+        //    the full frame rate while a card just sits there). While paused
+        //    (hover or idle) the same tick re-checks the hover state and the
+        //    system idle time, and the child keeps repainting so it can report
+        //    the mouse leaving the card promptly.
         let countdown_running = self
             .notifs
             .iter()
             .take(visible_count)
             .any(|n| n.kind == NotifKind::Denied && n.leaving.is_none());
-        if published_changed || animating || has_leaving || size_changed || pos_changed {
+        if published_changed
+            || animating
+            || has_leaving
+            || size_changed
+            || pos_changed
+            || (countdown_running && paused)
+        {
             ctx.request_repaint_of(vp_id);
         }
         if animating || has_leaving {
@@ -6686,7 +8222,7 @@ impl FileGuardApp {
                                                 ui,
                                                 &mut self.exe_icons,
                                                 &resolve_process_icon_path(p),
-                                                20.0,
+                                                24.0,
                                             );
                                             let w = (ui.available_width() - 160.0).max(80.0);
                                             let r = ui.add_sized(
@@ -6767,7 +8303,7 @@ impl FileGuardApp {
                                                 ui,
                                                 &mut self.exe_icons,
                                                 &resolve_process_icon_path(p),
-                                                20.0,
+                                                24.0,
                                             );
                                             let w = (ui.available_width() - 240.0).max(80.0);
                                             let r = ui.add_sized(
@@ -6838,7 +8374,7 @@ impl FileGuardApp {
                                             ui,
                                             &mut self.exe_icons,
                                             &resolve_process_icon_path(proc_name),
-                                            20.0,
+                                            24.0,
                                         );
                                         let w = (ui.available_width() - 300.0).max(80.0);
                                         let r = ui.add_sized(
@@ -6946,7 +8482,7 @@ impl FileGuardApp {
                                             ui,
                                             &mut self.exe_icons,
                                             &resolve_process_icon_path(p),
-                                            18.0,
+                                            22.0,
                                         );
                                         ui.label(RichText::new(p).size(12.0).color(col_text()));
                                         if ui.small_button("Убрать").clicked() {
@@ -7688,7 +9224,7 @@ impl FileGuardApp {
                             ui,
                             &mut self.exe_icons,
                             &resolve_process_icon_path(p),
-                            20.0,
+                            24.0,
                         );
                         let w = (ui.available_width() - 160.0).max(80.0);
                         let r = ui.add_sized(
@@ -8518,14 +10054,17 @@ impl eframe::App for FileGuardApp {
             self.apply_snapshot(s);
         }
 
-        // Tray requests (restore the main window / open Settings) and the
-        // live status, counters and journal lines published to the tray icon.
+        // Tray requests (restore the main window / open Settings), the live
+        // status, counters and journal lines published to the tray icon, and
+        // the result of any elevated notification-action helper in flight.
         if self.window_mode == WindowMode::Main {
             self.handle_tray(ctx);
+            self.poll_elevated_notif_action(ctx);
         }
 
         let visible = ctx.input(|i| i.viewport().visible()).unwrap_or(true);
-        let minimized_with_cards = !visible && !self.notifs.is_empty();
+        let pending_notif_work = !self.notifs.is_empty() || self.notif_elevated.is_some();
+        let minimized_with_cards = !visible && pending_notif_work;
         // A painted pass (`ui`) already schedules its own 200 ms countdown
         // tick or animation frame, so the forced paint is only requested
         // after a pass that did not reach `ui`.
@@ -8610,6 +10149,12 @@ impl eframe::App for FileGuardApp {
         let ctx = ui.ctx().clone();
         self.show_notification_window(&ctx);
         self.show_delete_confirm(&ctx);
+        self.show_missed_list(&ctx);
+        if self.notif_elevated.is_some() {
+            // An elevated notification action is in flight: poll its result
+            // file regularly (the poll itself never blocks the UI thread).
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
 
         // Background worker sends new snapshots; repaint periodically even
         // without user input so the data stays fresh. A minimized window is
@@ -8628,13 +10173,14 @@ impl eframe::App for FileGuardApp {
     }
 }
 
-/// Application icon for the taskbar / Alt+Tab / window class (64x64 RGBA
-/// generated from the emblem PNG by tools\make_icon.py).
+/// Application icon for the taskbar / Alt+Tab / window class: the 256x256
+/// RGBA frame generated from the emblem PNG by tools\make_icon.py (the in-app
+/// emblem keeps using the 64 px [`ICON_64`] texture).
 fn app_icon() -> std::sync::Arc<egui::IconData> {
     std::sync::Arc::new(egui::IconData {
-        rgba: ICON_64.to_vec(),
-        width: 64,
-        height: 64,
+        rgba: ICON_256.to_vec(),
+        width: 256,
+        height: 256,
     })
 }
 
@@ -8699,6 +10245,28 @@ fn main() -> eframe::Result {
                 show_message_box(
                     "FileGuard — Правило защиты",
                     &format!("Не удалось сохранить правило: {e}"),
+                );
+            }
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // Elevated helper of a notification-card action: `--apply-notif-action
+    // <request.json> <result-file>`. Started through UAC by «Разрешить» when
+    // allowing changes a protection rule and this client has no management
+    // rights; executes the IPC command synchronously, writes `ok` or
+    // `err:<message>` to the result file and exits without opening a window.
+    if let Some((request, result)) = parse_apply_notif_action(&args) {
+        let outcome = apply_notif_action_from_file(&request);
+        let _ = std::fs::remove_file(&request);
+        let text = helper_result_text(&outcome);
+        let wrote = std::fs::write(&result, &text).is_ok();
+        if let Err(e) = outcome {
+            if !wrote {
+                show_message_box(
+                    "FileGuard — Уведомление",
+                    &format!("Не удалось выполнить действие: {e}"),
                 );
             }
             std::process::exit(1);
@@ -8940,25 +10508,49 @@ mod launch_tests {
 
     #[test]
     fn notification_actions_follow_service_capability() {
-        // Read-only connected client: ask-user prompts stay usable, plain
-        // denials are disabled with an administrator hint.
+        // Read-only connected client: ask-user prompts stay usable directly,
+        // while plain denials get an enabled «Разрешить» marked for UAC and a
+        // disabled «В чёрный список» with an administrator hint.
         let (allow, deny, allow_tip, deny_tip) =
             notif_button_flags(false, true, "cmd.exe", Some(FG_MODE_ASK), true);
         assert!(allow);
         assert!(!deny);
         assert!(allow_tip.is_empty());
         assert!(deny_tip.contains("администратора"));
+        assert!(!notif_allow_needs_admin(
+            false,
+            true,
+            "cmd.exe",
+            Some(FG_MODE_ASK),
+            true
+        ));
 
         let (allow, deny, allow_tip, deny_tip) =
             notif_button_flags(false, true, "cmd.exe", Some(FG_MODE_ALLOW_LISTED), false);
-        assert!(!allow);
+        assert!(allow);
         assert!(!deny);
-        assert!(allow_tip.contains("администратора"));
-        assert!(!allow_tip.contains("запустите"));
+        assert!(allow_tip.is_empty());
         assert!(deny_tip.contains("администратора"));
+        // Changing a blocking rule is what needs elevation.
+        assert!(notif_allow_needs_admin(
+            false,
+            true,
+            "cmd.exe",
+            Some(FG_MODE_ALLOW_LISTED),
+            false
+        ));
+        // A denied card from an ask-mode rule (not a prompt answered by its
+        // own row) still changes the rule and needs elevation.
+        assert!(notif_allow_needs_admin(
+            false,
+            true,
+            "cmd.exe",
+            Some(FG_MODE_ASK),
+            false
+        ));
 
         // Service granted management (even to a non-elevated admin client):
-        // allow and blacklist work directly.
+        // allow and blacklist work directly, without a UAC shield.
         for mode in [
             FG_MODE_ALLOW_LISTED,
             FG_MODE_DENY_LISTED,
@@ -8970,13 +10562,21 @@ mod launch_tests {
             assert!(deny, "mode={mode}");
             assert!(allow_tip.is_empty());
             assert!(deny_tip.is_empty());
+            assert!(!notif_allow_needs_admin(
+                true,
+                true,
+                "cmd.exe",
+                Some(mode),
+                false
+            ));
         }
         let (allow, deny, _, _) =
             notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_ASK), true);
         assert!(allow);
         assert!(deny);
 
-        // Disconnected or unknown rule disables both actions.
+        // Disconnected or unknown rule disables both actions and never asks
+        // for elevation: there is nothing the helper could apply.
         let (allow, deny, _, _) =
             notif_button_flags(true, false, "cmd.exe", Some(FG_MODE_ASK), true);
         assert!(!allow);
@@ -8984,20 +10584,59 @@ mod launch_tests {
         let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", None, true);
         assert!(!allow);
         assert!(!deny);
+        for mode in [Some(FG_MODE_ALLOW_LISTED), Some(FG_MODE_ASK), None] {
+            assert!(!notif_allow_needs_admin(
+                false,
+                false,
+                "cmd.exe",
+                mode,
+                true
+            ));
+            assert!(!notif_allow_needs_admin(
+                false,
+                true,
+                "  ",
+                mode,
+                true
+            ));
+        }
+        assert!(!notif_allow_needs_admin(
+            false,
+            true,
+            "cmd.exe",
+            None,
+            false
+        ));
+
         // «Запретить всем» can be relaxed for one application through a
         // per-object exception, so a managing client gets «Разрешить» but
-        // never «В чёрный список».
+        // never «В чёрный список». A read-only client gets an elevated
+        // «Разрешить» (UAC) and still no blacklist action.
         let (allow, deny, allow_tip, deny_tip) =
             notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_DENY_ALL), false);
         assert!(allow);
         assert!(!deny);
         assert!(allow_tip.is_empty());
         assert!(!deny_tip.is_empty());
+        assert!(!notif_allow_needs_admin(
+            true,
+            true,
+            "cmd.exe",
+            Some(FG_MODE_DENY_ALL),
+            false
+        ));
         let (allow, deny, allow_tip, _) =
             notif_button_flags(false, true, "cmd.exe", Some(FG_MODE_DENY_ALL), false);
-        assert!(!allow);
+        assert!(allow);
         assert!(!deny);
-        assert!(allow_tip.contains("администратора"));
+        assert!(allow_tip.is_empty());
+        assert!(notif_allow_needs_admin(
+            false,
+            true,
+            "cmd.exe",
+            Some(FG_MODE_DENY_ALL),
+            false
+        ));
     }
 
     #[test]
@@ -9463,6 +11102,113 @@ mod rule_launch_tests {
     }
 
     #[test]
+    fn apply_notif_action_helper_flags_and_request_json_round_trip() {
+        assert_eq!(
+            parse_apply_notif_action(&args(&[
+                "--apply-notif-action",
+                r"C:\Temp\req.json",
+                r"C:\Temp\res.txt"
+            ])),
+            Some((r"C:\Temp\req.json".to_string(), r"C:\Temp\res.txt".to_string()))
+        );
+        assert_eq!(
+            parse_apply_notif_action(&args(&["--APPLY-NOTIF-ACTION", "a.json", "b.res"])),
+            Some(("a.json".to_string(), "b.res".to_string()))
+        );
+        assert_eq!(
+            parse_apply_notif_action(&args(&["--apply-notif-action", "a.json"])),
+            None
+        );
+        assert_eq!(
+            parse_apply_notif_action(&args(&["--apply-rule", "a.json", "b.res"])),
+            None
+        );
+
+        let req = NotifActionRequest::AllowPaths {
+            rule_id: 139,
+            process: r"C:\Program Files\App\app.exe".to_string(),
+            paths: vec![r"D:\Secret\one.txt".to_string(), r"D:\Secret\two.txt".to_string()],
+            ack_ids: vec![41, 42],
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""action":"allow_paths""#), "{json}");
+        let back: NotifActionRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
+        match back.into_command() {
+            Command::AllowPaths {
+                op,
+                rule_id,
+                process,
+                paths,
+                ack_ids,
+            } => {
+                assert_eq!(op, 1);
+                assert_eq!(rule_id, 139);
+                assert_eq!(process, r"C:\Program Files\App\app.exe");
+                assert_eq!(paths.len(), 2);
+                assert_eq!(ack_ids, vec![41, 42]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // A request without `ack_ids` defaults to an empty list: plain denials
+        // acknowledge nothing, exactly like a direct non-elevated rule change.
+        let back: NotifActionRequest = serde_json::from_str(
+            r#"{"action":"allow_paths","rule_id":7,"process":"cmd.exe","paths":["C:\\Data\\a.txt"]}"#,
+        )
+        .unwrap();
+        match back.into_command() {
+            Command::AllowPaths { op, rule_id, ack_ids, .. } => {
+                assert_eq!(op, 1);
+                assert_eq!(rule_id, 7);
+                assert!(ack_ids.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let req = NotifActionRequest::BlacklistProcess {
+            rule_id: 12,
+            process: "powershell.exe".to_string(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""action":"blacklist_process""#), "{json}");
+        let back: NotifActionRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
+        match back.into_command() {
+            Command::BlacklistProcess {
+                op,
+                rule_id,
+                process,
+            } => {
+                assert_eq!(op, 1);
+                assert_eq!(rule_id, 12);
+                assert_eq!(process, "powershell.exe");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn elevated_helper_result_text_round_trips() {
+        assert_eq!(helper_result_text(&Ok(())), "ok");
+        assert_eq!(helper_result_text(&Err("служба недоступна".into())), "err:служба недоступна");
+        assert_eq!(parse_helper_result("ok"), Ok(()));
+        assert_eq!(parse_helper_result("  ok\n"), Ok(()));
+        assert_eq!(
+            parse_helper_result("err:служба недоступна"),
+            Err("служба недоступна".to_string())
+        );
+        assert_eq!(
+            parse_helper_result("err:"),
+            Err("Операция не выполнена".to_string())
+        );
+        assert_eq!(
+            parse_helper_result("что-то пошло не так"),
+            Err("что-то пошло не так".to_string())
+        );
+    }
+
+    #[test]
     fn new_rule_editor_starts_wizard_at_target_without_elevation_state() {
         let ed = new_rule_editor(EditorKind::New, None);
         assert_eq!(ed.wizard_step, WizardStep::Target);
@@ -9512,6 +11258,7 @@ mod notif_tests {
             visible_since: None,
             remaining_secs: NOTIF_AUTO_CLOSE_SECS as u32,
             leaving: None,
+            resolved: false,
         }
     }
 
@@ -9556,7 +11303,7 @@ mod notif_tests {
             card(2, NotifKind::Denied, 1),
             card(3, NotifKind::Denied, 1),
         ];
-        advance_notif_visibility(&mut q, 2, t0);
+        advance_notif_visibility(&mut q, 2, t0, false);
         assert_eq!(q[0].remaining_secs, 18);
         assert_eq!(q[1].remaining_secs, 18);
         assert_eq!(q[2].remaining_secs, 18);
@@ -9566,7 +11313,7 @@ mod notif_tests {
 
         // 10 s visible: only the shown cards count down, the queued one
         // keeps its full lifetime.
-        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(10));
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(10), false);
         assert_eq!(q[0].remaining_secs, 8);
         assert_eq!(q[1].remaining_secs, 8);
         assert_eq!(q[2].remaining_secs, 18);
@@ -9574,7 +11321,7 @@ mod notif_tests {
 
         // The queued card never expires while it stays hidden, even long
         // after the lifetime of the visible cards is over.
-        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(60));
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(60), false);
         assert!(q[0].leaving.is_some());
         assert!(q[1].leaving.is_some());
         assert!(q[2].leaving.is_none());
@@ -9591,15 +11338,15 @@ mod notif_tests {
             card(3, NotifKind::Denied, 1),
         ];
         // Only one card fits; the other two wait in the queue.
-        advance_notif_visibility(&mut q, 1, t0);
-        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(10));
+        advance_notif_visibility(&mut q, 1, t0, false);
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(10), false);
         assert_eq!(q[0].remaining_secs, 8);
         assert_eq!(q[1].remaining_secs, 18);
         assert_eq!(q[2].remaining_secs, 18);
 
         // The first card closes after 18 s of visible time.
         let t1 = t0 + Duration::from_secs(18);
-        advance_notif_visibility(&mut q, 1, t1);
+        advance_notif_visibility(&mut q, 1, t1, false);
         assert!(q[0].leaving.is_some());
         assert!(q[1].leaving.is_none());
         assert!(q[2].leaving.is_none());
@@ -9608,19 +11355,19 @@ mod notif_tests {
         // starts its own full lifetime only now.
         q.remove(0);
         let t2 = t1 + Duration::from_millis(300);
-        advance_notif_visibility(&mut q, 1, t2);
+        advance_notif_visibility(&mut q, 1, t2, false);
         assert!(q[0].leaving.is_none());
         assert_eq!(q[0].remaining_secs, 18);
         assert!(q[0].visible_since.is_some());
         assert!(q[1].visible_since.is_none());
 
-        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(10));
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(10), false);
         assert_eq!(q[0].remaining_secs, 8);
         assert_eq!(q[1].remaining_secs, 18);
-        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(17));
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(17), false);
         assert!(q[0].leaving.is_none());
         assert_eq!(q[0].remaining_secs, 1);
-        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(18));
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(18), false);
         assert!(q[0].leaving.is_some());
         assert!(q[1].leaving.is_none());
         assert_eq!(q[1].remaining_secs, 18);
@@ -9630,18 +11377,18 @@ mod notif_tests {
     fn card_pushed_out_of_the_visible_stack_pauses_and_resumes() {
         let t0 = Instant::now();
         let mut q = vec![card(1, NotifKind::Denied, 1), card(2, NotifKind::Denied, 1)];
-        advance_notif_visibility(&mut q, 2, t0);
-        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(3));
+        advance_notif_visibility(&mut q, 2, t0, false);
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(3), false);
         assert_eq!(q[1].remaining_secs, 15);
         // The stack shrinks (for example the bottom card grew and no longer
         // leaves room for the second one): the second card is hidden.
-        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(5));
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(5), false);
         assert_eq!(q[0].remaining_secs, 13);
         assert_eq!(q[1].remaining_secs, 13);
         assert!(q[1].visible_since.is_none());
 
         // While hidden it does not expire with the visible card.
-        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(25));
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(25), false);
         assert!(q[0].leaving.is_some());
         assert!(q[1].leaving.is_none());
         assert_eq!(q[1].remaining_secs, 13);
@@ -9649,13 +11396,13 @@ mod notif_tests {
         // When it is shown again it resumes from 13 s, not from scratch.
         q.remove(0);
         let t2 = t0 + Duration::from_secs(26);
-        advance_notif_visibility(&mut q, 1, t2);
+        advance_notif_visibility(&mut q, 1, t2, false);
         assert!(q[0].leaving.is_none());
         assert_eq!(q[0].remaining_secs, 13);
-        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(8));
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(8), false);
         assert_eq!(q[0].remaining_secs, 5);
         assert!(q[0].leaving.is_none());
-        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(13));
+        advance_notif_visibility(&mut q, 1, t2 + Duration::from_secs(13), false);
         assert!(q[0].leaving.is_some());
     }
 
@@ -9663,8 +11410,8 @@ mod notif_tests {
     fn ask_cards_never_auto_close() {
         let t0 = Instant::now();
         let mut q = vec![card(1, NotifKind::Ask, 1)];
-        advance_notif_visibility(&mut q, 1, t0);
-        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(600));
+        advance_notif_visibility(&mut q, 1, t0, false);
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(600), false);
         assert!(q[0].leaving.is_none());
         assert!(q[0].visible_since.is_none());
     }
@@ -9732,14 +11479,14 @@ mod notif_tests {
 
         let t0 = Instant::now();
         let mut q = vec![card(1, NotifKind::Denied, 1)];
-        advance_notif_visibility(&mut q, 1, t0);
-        advance_notif_visibility(&mut q, 1, t0 + Duration::from_millis(800));
+        advance_notif_visibility(&mut q, 1, t0, false);
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_millis(800), false);
         assert_eq!(q[0].remaining_secs, 18);
         assert!(q[0].leaving.is_none());
-        advance_notif_visibility(&mut q, 1, t0 + Duration::from_millis(17_999));
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_millis(17_999), false);
         assert_eq!(q[0].remaining_secs, 1);
         assert!(q[0].leaving.is_none());
-        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(18));
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(18), false);
         assert_eq!(q[0].remaining_secs, 0);
         assert!(q[0].leaving.is_some());
     }
@@ -9748,20 +11495,242 @@ mod notif_tests {
     fn mixed_ask_and_denied_cards_tick_independently() {
         let t0 = Instant::now();
         let mut q = vec![card(1, NotifKind::Denied, 1), card(2, NotifKind::Ask, 1)];
-        advance_notif_visibility(&mut q, 2, t0);
-        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(10));
+        advance_notif_visibility(&mut q, 2, t0, false);
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(10), false);
         assert_eq!(q[0].remaining_secs, 8);
         assert!(q[0].leaving.is_none());
         assert_eq!(q[1].remaining_secs, 18);
         assert!(q[1].leaving.is_none());
         assert!(q[1].visible_since.is_none());
         // Once the denial expires, the ask card is still waiting for a decision.
-        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(18));
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(18), false);
         assert!(q[0].leaving.is_some());
         assert!(q[1].leaving.is_none());
-        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(600));
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(600), false);
         assert!(q[1].leaving.is_none());
         assert!(q[1].visible_since.is_none());
+    }
+
+    #[test]
+    fn idle_time_math_wraps_and_pauses_at_the_threshold() {
+        assert_eq!(input_idle_ms(1_000, 1_000), 0);
+        assert_eq!(input_idle_ms(1_000, 11_000), 10_000);
+        // GetTickCount wraps every 49.7 days; the subtraction must too.
+        assert_eq!(input_idle_ms(u32::MAX - 5, 10), 16);
+        assert_eq!(input_idle_ms(0, u32::MAX), u32::MAX as u64);
+
+        // Hover pauses immediately; idle pauses only after ten seconds.
+        assert!(!notif_countdown_paused(false, 0));
+        assert!(!notif_countdown_paused(false, 9_999));
+        assert!(notif_countdown_paused(false, NOTIF_IDLE_PAUSE_MS));
+        assert!(notif_countdown_paused(false, 600_000));
+        assert!(notif_countdown_paused(true, 0));
+        assert!(notif_countdown_paused(true, NOTIF_IDLE_PAUSE_MS));
+    }
+
+    #[test]
+    fn countdown_pauses_on_hover_or_idle_and_resumes_from_remainder() {
+        let t0 = Instant::now();
+        let mut q = vec![
+            card(1, NotifKind::Denied, 1),
+            card(2, NotifKind::Denied, 1),
+            card(3, NotifKind::Ask, 1),
+        ];
+        advance_notif_visibility(&mut q, 2, t0, false);
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(5), false);
+        assert_eq!(q[0].remaining_secs, 13);
+        assert_eq!(q[1].remaining_secs, 13);
+        assert_eq!(q[2].remaining_secs, 18);
+
+        // Pointer over the window / user idle: the elapsed time is folded into
+        // the accrued visible lifetime, the running clock is cleared and no
+        // card can expire while the pause lasts (even a minute later).
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(10), true);
+        assert_eq!(q[0].remaining_secs, 8);
+        assert_eq!(q[1].remaining_secs, 8);
+        assert!(q[0].visible_since.is_none());
+        assert!(q[1].visible_since.is_none());
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(60), true);
+        assert_eq!(q[0].remaining_secs, 8);
+        assert_eq!(q[1].remaining_secs, 8);
+        assert!(q[0].leaving.is_none());
+        assert!(q[1].leaving.is_none());
+        // Ask cards and queued cards are unaffected by the pause.
+        assert_eq!(q[2].remaining_secs, 18);
+        assert!(q[2].visible_since.is_none());
+
+        // Activity resumes: the countdown continues from the exact remainder.
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(60), false);
+        assert_eq!(q[0].remaining_secs, 8);
+        assert_eq!(q[1].remaining_secs, 8);
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(65), false);
+        assert_eq!(q[0].remaining_secs, 3);
+        assert_eq!(q[1].remaining_secs, 3);
+        assert!(q[0].leaving.is_none());
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(70), false);
+        assert!(q[0].leaving.is_some());
+        assert!(q[1].leaving.is_some());
+        assert!(q[2].leaving.is_none());
+    }
+
+    #[test]
+    fn paused_card_that_gets_hidden_keeps_its_remainder() {
+        let t0 = Instant::now();
+        let mut q = vec![card(1, NotifKind::Denied, 1), card(2, NotifKind::Denied, 1)];
+        advance_notif_visibility(&mut q, 1, t0, false);
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(4), true);
+        assert_eq!(q[0].remaining_secs, 14);
+        // While paused (hover/idle) the card is pushed out of the stack: its
+        // accrued 4 s stay frozen and it resumes with 14 s once shown again.
+        advance_notif_visibility(&mut q, 0, t0 + Duration::from_secs(40), true);
+        assert_eq!(q[0].remaining_secs, 14);
+        assert_eq!(q[1].remaining_secs, 18);
+        assert!(q[0].visible_since.is_none());
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(40), false);
+        assert_eq!(q[0].remaining_secs, 14);
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(54), false);
+        assert!(q[0].leaving.is_some());
+        assert!(q[1].leaving.is_none());
+        assert_eq!(q[1].remaining_secs, 18);
+    }
+
+    #[test]
+    fn missed_items_merge_by_rule_process_kind_and_keep_newest_first() {
+        let mut missed = Vec::new();
+        let mut next_uid = 0;
+        let mut first = card(1, NotifKind::Denied, 1);
+        first.timestamp_ms = 1_000;
+        // The user unchecked the object in the first card; the merge must keep
+        // that choice while a new object arrives checked.
+        first.entries[0].checked = false;
+        record_missed(&mut missed, first, &mut next_uid);
+        assert_eq!(missed.len(), 1);
+        assert_eq!(missed[0].uid, 1);
+        assert_eq!(missed[0].entries.len(), 1);
+
+        // Same rule + process + kind + reason: merged into the existing entry.
+        let mut second = card(2, NotifKind::Denied, 2);
+        second.timestamp_ms = 2_000;
+        record_missed(&mut missed, second, &mut next_uid);
+        assert_eq!(missed.len(), 1);
+        assert_eq!(missed[0].uid, 1, "merged item keeps its stable uid");
+        assert_eq!(missed[0].entries.len(), 2);
+        assert!(!missed[0].entries[0].checked, "existing checkbox choice is kept");
+        assert!(missed[0].entries[1].checked, "new objects arrive checked");
+        assert_eq!(missed[0].entries[0].count, 2);
+        assert_eq!(missed[0].count, 2);
+        assert_eq!(missed[0].timestamp_ms, 2_000);
+        assert_eq!(missed[0].pid, 1002, "latest pid wins");
+        assert!(missed[0].leaving.is_none());
+        assert_eq!(missed[0].remaining_secs, 0);
+
+        // Different kind / process / reason: separate entries, newest first.
+        let mut ask = card(3, NotifKind::Ask, 1);
+        ask.timestamp_ms = 1_500;
+        record_missed(&mut missed, ask, &mut next_uid);
+        let mut other_process = card(4, NotifKind::Denied, 1);
+        other_process.process = "notepad.exe".to_string();
+        other_process.timestamp_ms = 1_200;
+        record_missed(&mut missed, other_process, &mut next_uid);
+        assert_eq!(missed.len(), 3);
+        assert_eq!(
+            missed.iter().map(|m| m.timestamp_ms).collect::<Vec<_>>(),
+            vec![2_000, 1_500, 1_200]
+        );
+        let mut uids: Vec<u64> = missed.iter().map(|m| m.uid).collect();
+        uids.sort_unstable();
+        uids.dedup();
+        assert_eq!(uids.len(), missed.len(), "missed uids are unique");
+    }
+
+    #[test]
+    fn missed_items_are_capped_and_resolved_cards_are_not_recorded() {
+        let mut missed = Vec::new();
+        let mut next_uid = 0;
+        for i in 0..(MISSED_MAX_ITEMS + 10) {
+            let mut c = card(i as u64 + 1, NotifKind::Denied, 1);
+            c.rule_id = 1_000 + i as u32;
+            c.process = format!("app{i}.exe");
+            c.timestamp_ms = i as i64;
+            record_missed(&mut missed, c, &mut next_uid);
+        }
+        assert_eq!(missed.len(), MISSED_MAX_ITEMS);
+        assert_eq!(missed[0].timestamp_ms, (MISSED_MAX_ITEMS + 9) as i64);
+        assert_eq!(missed.last().unwrap().timestamp_ms, 10);
+
+        // A card resolved by the user (Allow / Keep blocked / Blacklist) is
+        // never recorded, even if its removal path calls the recorder.
+        let mut resolved = card(9_999, NotifKind::Denied, 1);
+        resolved.rule_id = 9_999;
+        resolved.resolved = true;
+        resolved.timestamp_ms = 99_999;
+        record_missed(&mut missed, resolved, &mut next_uid);
+        assert_eq!(missed.len(), MISSED_MAX_ITEMS);
+        assert!(!missed.iter().any(|m| m.rule_id == 9_999));
+
+        // A uid collision with a different notification key is resolved by
+        // assigning a fresh uid instead of overwriting/duplicating.
+        let mut collide = card(50, NotifKind::Denied, 1);
+        collide.rule_id = 12_345;
+        collide.process = "unique.exe".to_string();
+        collide.timestamp_ms = 50_000;
+        record_missed(&mut missed, collide, &mut next_uid);
+        assert_eq!(missed.len(), MISSED_MAX_ITEMS);
+        assert_eq!(missed[0].rule_id, 12_345);
+        assert_eq!(missed[0].uid, next_uid);
+        assert_eq!(missed.iter().filter(|m| m.uid == missed[0].uid).count(), 1);
+
+        // Dropping by uid removes exactly that item.
+        let removed_uid = missed[0].uid;
+        assert!(drop_missed(&mut missed, removed_uid));
+        assert!(!drop_missed(&mut missed, removed_uid));
+        assert_eq!(missed.len(), MISSED_MAX_ITEMS - 1);
+        assert!(!missed.iter().any(|m| m.uid == removed_uid));
+    }
+
+    #[test]
+    fn stale_ask_missed_items_are_pruned_against_pending_ids() {
+        let mut missed = Vec::new();
+        let mut next_uid = 0;
+        let mut ask = card(1, NotifKind::Ask, 2);
+        ask.event_ids = vec![11, 12];
+        ask.entries[0].event_ids = vec![11];
+        ask.entries[1].event_ids = vec![12];
+        record_missed(&mut missed, ask, &mut next_uid);
+        let denied = card(2, NotifKind::Denied, 1);
+        record_missed(&mut missed, denied, &mut next_uid);
+        assert_eq!(missed.len(), 2);
+
+        // Event 11 was resolved elsewhere: its object and id disappear, the
+        // still-pending id 12 keeps the item actionable.
+        let pending: HashSet<i64> = [12].into_iter().collect();
+        prune_missed_ask(&mut missed, &pending);
+        assert_eq!(missed.len(), 2);
+        let ask = missed.iter().find(|m| m.kind == NotifKind::Ask).unwrap();
+        assert_eq!(ask.event_ids, vec![12]);
+        assert_eq!(ask.entries.len(), 1);
+        assert_eq!(ask.entries[0].event_ids, vec![12]);
+
+        // No pending ids at all: the ask item is dropped, denied items stay.
+        prune_missed_ask(&mut missed, &HashSet::new());
+        assert_eq!(missed.len(), 1);
+        assert_eq!(missed[0].kind, NotifKind::Denied);
+    }
+
+    #[test]
+    fn missed_ask_items_are_hidden_while_pending_card_covers_them() {
+        let ask = card(1, NotifKind::Ask, 1);
+        let denied = card(2, NotifKind::Denied, 1);
+        let pending: HashSet<i64> = [1].into_iter().collect();
+        assert!(missed_hidden_by_pending(&ask, &pending));
+        assert!(!missed_hidden_by_pending(&denied, &pending));
+        // A prompt whose id is not pending is not hidden.
+        assert!(!missed_hidden_by_pending(&ask, &HashSet::new()));
+
+        let missed = vec![ask, denied];
+        let visible = visible_missed(&missed, &pending);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].kind, NotifKind::Denied);
     }
 }
 
@@ -10116,5 +12085,409 @@ mod rule_card_tests {
         let (label, fg, bg) = process_access_right(FG_MODE_DENY_LISTED);
         assert_eq!(label, "Доступ запрещён");
         assert_eq!((fg, bg), (col_vermilion_deep(), col_vermilion_pale()));
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn every_page_maps_to_a_distinct_nav_icon_and_crumb() {
+        let mut icons: Vec<PageIcon> = Vec::new();
+        let mut numbers: Vec<&'static str> = Vec::new();
+        for page in Page::ALL {
+            let icon = page.icon();
+            assert!(
+                !icons.contains(&icon),
+                "page {:?} reuses an icon kind",
+                page.title()
+            );
+            icons.push(icon);
+            let number = page_number_for_title(page.title());
+            assert_ne!(number, "00", "page {:?} has no ledger crumb", page.title());
+            assert!(
+                !numbers.contains(&number),
+                "page {:?} reuses ledger number {number}",
+                page.title()
+            );
+            numbers.push(number);
+        }
+        assert_eq!(icons.len(), Page::ALL.len());
+        assert_eq!(icons.len(), PageIcon::ALL.len());
+        for icon in PageIcon::ALL {
+            assert_eq!(
+                icons.iter().filter(|&&i| i == icon).count(),
+                1,
+                "icon {icon:?} must belong to exactly one page"
+            );
+        }
+    }
+
+    #[test]
+    fn events_grid_stays_wider_than_the_window_and_has_all_columns() {
+        assert_eq!(EVENTS_COL_W.len(), 10);
+        assert!(EVENTS_COL_W.iter().all(|&w| w >= 48.0));
+        let expected = EVENTS_COL_W.iter().sum::<f32>()
+            + EVENTS_COL_GAP * (EVENTS_COL_W.len() - 1) as f32;
+        assert_eq!(events_grid_min_width(), expected);
+        // Wider than the content area of the minimum main window
+        // (960 px window - 214 px rail - margins), so the horizontal scroll
+        // bar always has a real range instead of the columns squeezing.
+        assert!(
+            events_grid_min_width() > 1000.0,
+            "events grid width {} is too narrow to need sideways scrolling",
+            events_grid_min_width()
+        );
+        assert!(EVENTS_TABLE_MAX_H >= 240.0);
+        // 25 px per row (18 px cell + 5 px gap + 2 px) plus a ~23 px header:
+        // the fitting threshold leaves a margin under the bounded height, while
+        // two more rows certainly overflow it and need the scrolling viewport.
+        assert!(23.0 + EVENTS_FITTING_ROWS as f32 * 25.0 <= EVENTS_TABLE_MAX_H - 20.0);
+        assert!(23.0 + (EVENTS_FITTING_ROWS + 2) as f32 * 25.0 > EVENTS_TABLE_MAX_H);
+    }
+
+    #[test]
+    fn app_icon_uses_the_256px_frame_while_in_app_logo_stays_64px() {
+        assert_eq!(ICON_64.len(), 64 * 64 * 4);
+        assert_eq!(ICON_256.len(), 256 * 256 * 4);
+        let icon = app_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] != 0));
+        let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON_64);
+        assert_eq!((img.width(), img.height()), (64, 64));
+    }
+
+    fn sample_events(n: usize) -> Vec<EventRecord> {
+        (0..n)
+            .map(|i| EventRecord {
+                id: i as i64,
+                timestamp_ms: 1_700_000_000_000 + i as i64 * 1000,
+                pid: 1000 + i as u32,
+                process: r"C:\Windows\System32\cmd.exe".to_string(),
+                path: format!(r"C:\Protected\Folder\Subfolder\very_long_file_name_{i}.docx"),
+                operation: FG_OP_READ,
+                access_mask: FG_ACCESS_READ,
+                decision: if i % 2 == 0 {
+                    FG_DECISION_ALLOW
+                } else {
+                    FG_DECISION_DENY
+                },
+                rule_id: 1,
+                rule_name: "Rule".to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Handles of the scroll bars painted by `draw_events_table`: 8 px thick
+    /// bars filled with the muted stroke colour at rest, ink on hover or gold
+    /// while dragged. Returns every such bar (horizontal and vertical).
+    fn scroll_bar_handles(out: &egui::FullOutput) -> Vec<Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.fill == col_muted() || r.fill == col_ink() || r.fill == col_gold_deep())
+                        && ((r.rect.height() - 8.0).abs() < 0.6
+                            || (r.rect.width() - 8.0).abs() < 0.6) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Horizontal scroll-bar handle painted by `draw_events_table`.
+    fn horizontal_handle(out: &egui::FullOutput) -> Option<Rect> {
+        scroll_bar_handles(out)
+            .into_iter()
+            .find(|r| (r.height() - 8.0).abs() < 0.6 && r.width() > 24.0)
+    }
+
+    /// Vertical scroll-bar handle painted by `draw_events_table`.
+    fn vertical_handle(out: &egui::FullOutput) -> Option<Rect> {
+        scroll_bar_handles(out)
+            .into_iter()
+            .find(|r| (r.width() - 8.0).abs() < 0.6 && r.height() > 24.0)
+    }
+
+    #[test]
+    fn events_table_has_a_pinned_draggable_horizontal_scroll_bar() {
+        use eframe::egui::{self, pos2, vec2, Modifiers, PointerButton, Rect};
+        let events = sample_events(80);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let run = |events_in: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 600.0))),
+                    events: events_in,
+                    ..Default::default()
+                },
+                |ui| draw_events_table(ui, &events),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        // Two settling frames so the scroll areas know their content sizes.
+        let _ = run(vec![]);
+        let first = run(vec![]);
+        let handle = horizontal_handle(&first).expect("horizontal scroll bar handle must be drawn");
+        let bar_y = handle.center().y;
+        // Pinned at the bottom of the 400 px table box, with the row area above
+        // and the scroll bar inside the content height (not below 80 rows).
+        assert!(
+            (EVENTS_TABLE_MAX_H - 16.0..=EVENTS_TABLE_MAX_H).contains(&bar_y),
+            "scroll bar must sit at the bottom of the bounded table box, got y={bar_y}"
+        );
+        assert!(handle.height() >= 7.0 && handle.height() <= 10.0);
+        // The grid is wider than the 700 px viewport, so the handle covers only
+        // part of the track and there is a real horizontal range to drag.
+        assert!(
+            handle.width() > 80.0 && handle.width() < 500.0,
+            "unexpected handle width {}",
+            handle.width()
+        );
+        // The rows viewport also shows its own vertical bar pinned to the
+        // right edge of the visible table (inside the 700 px window).
+        let vbar = vertical_handle(&first).expect("vertical scroll bar handle must be drawn");
+        assert!(
+            vbar.right() <= 700.0 && vbar.left() > 600.0,
+            "vertical bar must sit at the right edge of the viewport, got {:?}",
+            vbar
+        );
+        assert!(
+            vbar.height() > 30.0 && vbar.height() < EVENTS_TABLE_MAX_H,
+            "vertical handle must represent the hidden rows, got height {}",
+            vbar.height()
+        );
+        let start = handle.center();
+        let _ = run(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let moved = start + vec2(90.0, 0.0);
+        let _ = run(vec![egui::Event::PointerMoved(moved)]);
+        let dragged = run(vec![
+            egui::Event::PointerMoved(moved),
+            egui::Event::PointerButton {
+                pos: moved,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let after = horizontal_handle(&dragged).expect("handle must still be drawn after dragging");
+        assert!(
+            after.left() > handle.left() + 20.0,
+            "dragging the bar must scroll the table right: before {:?}, after {:?}",
+            handle,
+            after
+        );
+        // Vertical wheel over the table must not be turned into horizontal
+        // scrolling by the horizontal ScrollArea.
+        let _ = run(vec![]);
+        let hover = pos2(200.0, 120.0);
+        let _ = run(vec![egui::Event::PointerMoved(hover)]);
+        let _ = run(vec![
+            egui::Event::PointerMoved(hover),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let wheeled = run(vec![egui::Event::PointerMoved(hover)]);
+        let wheel_handle = horizontal_handle(&wheeled).expect("handle must still be drawn");
+        assert!(
+            (wheel_handle.left() - after.left()).abs() < 8.0,
+            "plain wheel must not scroll the table sideways: {:?} -> {:?}",
+            after,
+            wheel_handle
+        );
+        // The same wheel belongs to the rows viewport: the table scrolls its
+        // rows vertically inside the bounded box instead of ignoring the wheel.
+        let painted_texts = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before_texts = painted_texts(&first);
+        let after_texts = painted_texts(&wheeled);
+        assert_ne!(
+            before_texts, after_texts,
+            "mouse wheel over the rows must scroll them vertically"
+        );
+        // Rows are clipped to the 400 px box: nothing from the lower 80-row
+        // tail is visible below the horizontal scroll bar.
+        let lowest = wheeled
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if cs.clip_rect.contains(t.pos) => Some(t.pos.y),
+                _ => None,
+            })
+            .fold(f32::MIN, f32::max);
+        assert!(
+            lowest <= 404.0,
+            "rows must stay inside the bounded table box, lowest visible text at y={lowest}"
+        );
+    }
+
+    #[test]
+    fn short_events_table_keeps_page_wheel_and_hides_idle_vertical_bar() {
+        use eframe::egui::{self, pos2, vec2, Modifiers, Rect};
+        let events = sample_events(EVENTS_FITTING_ROWS);
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let run = |events_in: Vec<egui::Event>| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 600.0))),
+                    events: events_in,
+                    ..Default::default()
+                },
+                |ui| draw_events_table(ui, &events),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let _ = run(vec![]);
+        let first = run(vec![]);
+        let handle = horizontal_handle(&first).expect("horizontal scroll bar handle must be drawn");
+        // The whole short table fits in the bounded height, so its horizontal
+        // bar sits at the natural bottom of the rows, not at a 400 px viewport.
+        assert!(
+            handle.center().y > 200.0 && handle.center().y <= EVENTS_TABLE_MAX_H,
+            "short table must not be padded to the full viewport height, bar at y={}",
+            handle.center().y
+        );
+        assert!(
+            vertical_handle(&first).is_none(),
+            "a short table fitting in EVENTS_TABLE_MAX_H must not draw a vertical bar"
+        );
+        // A plain wheel over the short table is not captured by it: the rows
+        // stay put, so the surrounding page scroll area receives the wheel.
+        let hover = pos2(200.0, 120.0);
+        let _ = run(vec![egui::Event::PointerMoved(hover)]);
+        let _ = run(vec![
+            egui::Event::PointerMoved(hover),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let wheeled = run(vec![egui::Event::PointerMoved(hover)]);
+        let handle_after = horizontal_handle(&wheeled).expect("handle must still be drawn");
+        assert!(
+            (handle_after.left() - handle.left()).abs() < 0.5,
+            "wheel over a short table must not move it sideways: {:?} -> {:?}",
+            handle,
+            handle_after
+        );
+        let row_tops = |out: &egui::FullOutput| -> Vec<i32> {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "cmd.exe" => {
+                        Some(t.pos.y.round() as i32)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            row_tops(&first),
+            row_tops(&wheeled),
+            "wheel over a short table must not scroll its rows"
+        );
+    }
+
+    #[test]
+    fn nav_entry_geometry_matches_the_shifted_icon_layout() {
+        let content_w = NAV_RAIL_W - 16.0; // 8 px inner margins on both sides
+        // The icon clears the 3 px gold active-index bar and ends before the
+        // ledger number; the number ends before the text column.
+        assert!(NAV_ICON_X >= 6.0);
+        let icon_right = NAV_ICON_X + NAV_ICON_SIZE;
+        assert!(icon_right + 4.0 <= NAV_NUM_X, "number overlaps the icon");
+        let num_right = NAV_NUM_X + 14.0; // two monospace digits at 10 px
+        assert!(num_right + 4.0 <= NAV_TEXT_X, "text overlaps the number");
+        // The icon is vertically centred in the entry; text starts near the top.
+        assert!(NAV_ICON_SIZE <= NAV_ITEM_H);
+        assert!(NAV_ICON_X + NAV_ICON_SIZE <= content_w);
+        // Even after the shift the text column keeps room for the hint inside
+        // the rail (8 px right padding plus the elision in paint_nav_line).
+        assert!(
+            content_w - 8.0 - NAV_TEXT_X >= 110.0,
+            "text column {} is too narrow",
+            content_w - 8.0 - NAV_TEXT_X
+        );
+    }
+
+    #[test]
+    fn every_nav_icon_paints_shapes_inside_its_own_box() {
+        use eframe::egui::{self, pos2, vec2, Rect};
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let origin = |i: usize| {
+            Rect::from_min_size(
+                pos2(10.0 + i as f32 * 40.0, 20.0),
+                vec2(NAV_ICON_SIZE, NAV_ICON_SIZE),
+            )
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter().clone();
+                for (i, page) in Page::ALL.into_iter().enumerate() {
+                    page_icon(&painter, origin(i), page, col_ink());
+                }
+            },
+        );
+        out.textures_delta.clear();
+        let bounds: Vec<Rect> = out
+            .shapes
+            .iter()
+            .map(|cs| cs.shape.visual_bounding_rect())
+            .filter(|r| r.is_finite() && r.is_positive())
+            .collect();
+        let boxes: Vec<Rect> = (0..Page::ALL.len())
+            .map(|i| origin(i).expand(2.0))
+            .collect();
+        for (i, page) in Page::ALL.into_iter().enumerate() {
+            let count = bounds.iter().filter(|r| boxes[i].intersects(**r)).count();
+            assert!(
+                count >= 1,
+                "nav icon {:?} painted nothing in its box",
+                page.icon()
+            );
+        }
+        // The 20 px icons sit in 40 px slots: every shape belongs to exactly
+        // one icon and none spills into a neighbouring slot.
+        for r in bounds.iter().filter(|r| boxes.iter().any(|b| b.intersects(**r))) {
+            let owners = boxes.iter().filter(|b| b.intersects(*r)).count();
+            assert_eq!(owners, 1, "icon shape {r:?} intersects {owners} icon boxes");
+        }
     }
 }
