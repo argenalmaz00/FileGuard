@@ -51,8 +51,8 @@ pub struct Rule {
     /// denied with `PROCESS_DENIED` regardless of the rule mode. Filled by
     /// the "В чёрный список" action of the notification window.
     pub processes_deny: Vec<String>,
-    /// Preconfigured per-object access profiles (notification-window
-    /// exceptions can also be added at runtime). Ignored for deny-all mode.
+    /// Per-object exceptions (application + object). Work in every mode,
+    /// including deny-all; the explicit deny list still wins.
     pub exceptions: Vec<RuleException>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -156,16 +156,20 @@ pub struct ServiceInfo {
 
 // ---- Access mask helpers ---------------------------------------------------
 
-/// (bit, Russian label) in GUI order.
-pub const ACCESS_ITEMS: [(u32, &str); 7] = [
-    (FG_ACCESS_READ, "Чтение"),
+/// (bit, Russian label) in GUI order. Directory browsing has no separate
+/// checkbox: it is covered by "Чтение" (`FG_ACCESS_READ`) and the service
+/// always sets `FG_ACCESS_LIST_DIR` together with it.
+pub const ACCESS_ITEMS: [(u32, &str); 6] = [
+    (FG_ACCESS_READ, "Чтение и просмотр папок"),
     (FG_ACCESS_WRITE, "Запись"),
     (FG_ACCESS_DELETE, "Удаление"),
     (FG_ACCESS_RENAME, "Переименование"),
     (FG_ACCESS_CREATE, "Создание"),
     (FG_ACCESS_SET_ATTR, "Смена атрибутов"),
-    (FG_ACCESS_LIST_DIR, "Листинг каталога"),
 ];
+
+/// Bits toggled by the rule editor (everything except the folded-in listing bit).
+pub const ACCESS_EDIT_MASK: u32 = FG_ACCESS_ALL & !FG_ACCESS_LIST_DIR;
 
 pub fn access_mask_names(mask: u32) -> String {
     let mut names = Vec::new();
@@ -173,6 +177,10 @@ pub fn access_mask_names(mask: u32) -> String {
         if mask & bit != 0 {
             names.push(name);
         }
+    }
+    // Legacy rules saved with the standalone listing bit only.
+    if mask & FG_ACCESS_LIST_DIR != 0 && mask & FG_ACCESS_READ == 0 {
+        names.push("Просмотр папок");
     }
     if names.is_empty() {
         "—".to_string()
@@ -184,21 +192,19 @@ pub fn access_mask_names(mask: u32) -> String {
 pub fn mode_name(mode: u32) -> &'static str {
     match mode {
         FG_MODE_DENY_ALL => "Запретить всем",
-        FG_MODE_ALLOW_LISTED => "Разрешить только указанным",
-        FG_MODE_DENY_LISTED => "Запретить указанным",
-        FG_MODE_ASK => "Спрашивать пользователя",
-        FG_MODE_TRUSTED_ONLY => "Только доверенные",
+        FG_MODE_ALLOW_LISTED | FG_MODE_TRUSTED_ONLY => "Разрешить только приложениям из списка",
+        FG_MODE_DENY_LISTED => "Запретить приложениям из списка",
+        FG_MODE_ASK => "Спрашивать при каждом доступе",
         _ => "Неизвестный режим",
     }
 }
 
 pub fn mode_description(mode: u32) -> &'static str {
     match mode {
-        FG_MODE_DENY_ALL => "Доступ запрещён всем. Ядерные запросы (включая сетевые share-запросы SMB) и обычные процессы блокируются; не проверяются только paging I/O и системные запросы без процесса (PID 0).",
-        FG_MODE_ALLOW_LISTED => "Доступ разрешён только перечисленным приложениям, остальным — запрещён.",
-        FG_MODE_DENY_LISTED => "Перечисленным приложениям доступ запрещён, остальным — разрешён. Сетевые запросы через SMB обрабатываются процессом System, поэтому приложение-источник для них не определяется и такие запросы разрешаются; если процесс-источник определить невозможно, доступ запрещается.",
-        FG_MODE_ASK => "Приложения из списка получают доступ, у остальных доступ блокируется, а пользователю показывается уведомление с предложением разрешить приложение.",
-        FG_MODE_TRUSTED_ONLY => "Доступ разрешён только доверенным приложениям из списка; остальным (в том числе неопознанным процессам) — запрещён.",
+        FG_MODE_DENY_ALL => "Доступ запрещён всем приложениям. Открыть доступ можно только исключением: конкретное приложение + конкретный объект (вкладка «Приложения и исключения»).",
+        FG_MODE_ALLOW_LISTED | FG_MODE_TRUSTED_ONLY => "Доступ разрешён только приложениям из списка, всем остальным — запрещён.",
+        FG_MODE_DENY_LISTED => "Приложениям из списка доступ запрещён, всем остальным — разрешён.",
+        FG_MODE_ASK => "Приложения из списка получают доступ сразу. У остальных доступ блокируется, а вам показывается уведомление с кнопкой «Разрешить».",
         _ => "",
     }
 }
@@ -210,7 +216,7 @@ pub fn reason_name(reason: u32) -> &'static str {
         FG_REASON_NOT_LISTED => "Процесс не в списке разрешённых",
         FG_REASON_PROCESS_DENIED => "Процесс в списке запрещённых",
         FG_REASON_ASK => "Требуется подтверждение пользователя",
-        FG_REASON_NOT_TRUSTED => "Процесс не является доверенным",
+        FG_REASON_NOT_TRUSTED => "Процесс не в списке разрешённых",
         FG_REASON_PROTECTED_ANCESTOR => "Переименование папки с защищённым объектом",
         _ => "Другая причина",
     }

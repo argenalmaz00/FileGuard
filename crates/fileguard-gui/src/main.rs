@@ -6,13 +6,19 @@
 //!
 //! The GUI is a client of the service: whether the user may change rules and
 //! settings is decided by the service (`ServiceInfo::can_manage`); the client
-//! only renders that state. The separate settings window (`--settings`) and
-//! the separate rule-editor window (`--rule-editor`) are launched from the
-//! main window with the Windows UAC shield (`runas`), so they always run with
-//! administrator rights.
+//! only renders that state. The separate settings window (`--settings`), the
+//! rule editor (`--rule-editor`) and the quick rule wizard (`--rule-wizard`)
+//! are all opened WITHOUT elevation: the user can browse and prepare changes
+//! right away, and administrator rights (UAC) are requested only when the
+//! user clicks «Сохранить» / «Создать правило». That click starts an elevated
+//! helper (`--apply-settings` / `--apply-rule`) which applies the change to
+//! the service and reports the result back to the window.
+//! The visual language is the "Paper Ledger" design (`theme.rs`): the
+//! palette follows the Windows light/dark app setting live.
 
 mod ipc;
 mod sound;
+mod theme;
 mod tray;
 mod winicons;
 
@@ -30,33 +36,15 @@ use fileguard_core::*;
 use fileguard_protocol::paths::normalize_dos_path;
 use fileguard_protocol::*;
 use ipc::{Command, Snapshot};
+use theme::*;
 
 // ---------------------------------------------------------------------------
 // Palette
 // ---------------------------------------------------------------------------
-
-const BG: Color32 = Color32::from_rgb(13, 18, 28);
-const PANEL: Color32 = Color32::from_rgb(19, 26, 39);
-const CARD: Color32 = Color32::from_rgb(25, 34, 50);
-const BORDER: Color32 = Color32::from_rgb(44, 58, 82);
-const TEXT: Color32 = Color32::from_rgb(228, 234, 243);
-const MUTED: Color32 = Color32::from_rgb(142, 158, 181);
-const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
-const ACCENT_DARK: Color32 = Color32::from_rgb(30, 58, 105);
-const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-const GREEN_DARK: Color32 = Color32::from_rgb(16, 78, 60);
-const RED: Color32 = Color32::from_rgb(248, 113, 113);
-const RED_DARK: Color32 = Color32::from_rgb(88, 30, 36);
-const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const AMBER_DARK: Color32 = Color32::from_rgb(88, 64, 16);
-const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-const VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
-/// Background of the custom (client-side) title bar and its hairline border.
-const TITLEBAR_BG: Color32 = Color32::from_rgb(15, 21, 33);
-const TITLEBAR_LINE: Color32 = Color32::from_rgb(34, 46, 66);
-/// Windows 11-style close button hover / press colours.
-const CLOSE_HOVER: Color32 = Color32::from_rgb(196, 43, 28);
-const CLOSE_PRESSED: Color32 = Color32::from_rgb(160, 32, 24);
+// Colours live in `theme` (Impeccable "Paper and Instruments": light
+// "Paper Ledger" and its dark counterpart; the active palette follows the
+// Windows app-mode setting). Use the `col_*()` accessors below instead of
+// hard-coded colours.
 
 // Custom window chrome geometry (logical points).
 /// Height of the custom title bar.
@@ -103,18 +91,20 @@ fn is_settings_launch(args: &[String]) -> bool {
 }
 
 /// How the current process was launched. The main window owns the tray icon
-/// and notifications; the settings and rule-editor windows are separate
-/// elevated native windows without a tray icon.
+/// and notifications; the settings, rule-editor and quick rule-wizard windows
+/// are separate plain (non-elevated) native windows without a tray icon that
+/// ask for UAC only when the user saves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WindowMode {
     Main,
     Settings,
     RuleEditor,
+    RuleWizard,
 }
 
-/// Request passed on the command line to the separate elevated rule-editor
-/// window: either compose a new rule (optionally prefilled with one protected
-/// path and its kind `file`/`folder`/`disk`) or edit an existing rule by id.
+/// Request passed on the command line to the separate rule-editor window:
+/// either compose a new rule (optionally prefilled with one protected path
+/// and its kind `file`/`folder`/`disk`) or edit an existing rule by id.
 #[derive(Clone, Debug, PartialEq)]
 enum RuleEditorLaunch {
     New { path: Option<(String, String)> },
@@ -173,6 +163,49 @@ fn parse_rule_editor_launch(args: &[String]) -> Option<RuleEditorLaunch> {
 
 fn is_rule_editor_launch(args: &[String]) -> bool {
     parse_rule_editor_launch(args).is_some()
+}
+
+/// True when the GUI was started as the quick step-by-step rule creator
+/// (`--rule-wizard`, optionally with `--path`/`--kind`). The wizard is an
+/// ordinary non-elevated window; elevation happens only on «Создать правило».
+fn is_rule_wizard_launch(args: &[String]) -> bool {
+    args.iter().any(|a| a.eq_ignore_ascii_case("--rule-wizard"))
+}
+
+/// Parses the `--rule-wizard` launch switches. Returns `None` when the process
+/// was not started as the wizard; otherwise `New { path }` with an optional
+/// preselected protected object.
+fn parse_rule_wizard_launch(args: &[String]) -> Option<RuleEditorLaunch> {
+    if !is_rule_wizard_launch(args) {
+        return None;
+    }
+    let mut path: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.eq_ignore_ascii_case("--path") {
+            if let Some(v) = args.get(i + 1) {
+                path = Some(v.clone());
+                i += 1;
+            }
+        } else if a.eq_ignore_ascii_case("--kind") {
+            if let Some(v) = args.get(i + 1) {
+                kind = Some(v.to_ascii_lowercase());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    let path = path.map(|p| {
+        let k = match kind.as_deref() {
+            Some("file") => "file",
+            Some("disk") => "disk",
+            _ => "folder",
+        };
+        (p, k.to_string())
+    });
+    Some(RuleEditorLaunch::New { path })
 }
 
 /// Quotes one argument following the standard Windows `CommandLineToArgvW`
@@ -239,6 +272,9 @@ fn rule_editor_params(launch: &RuleEditorLaunch) -> Vec<String> {
 }
 
 /// One command-line string for `ShellExecuteW`, with every argument quoted.
+/// Kept for the launch-flag tests (the windows are now started as plain
+/// processes with an argument vector, see [`launch_plain_with_args`]).
+#[cfg(test)]
 fn rule_editor_command_line(launch: &RuleEditorLaunch) -> String {
     rule_editor_params(launch)
         .iter()
@@ -280,22 +316,195 @@ fn launch_elevated_with_params(params: &str, window_name: &str) -> Result<(), St
         Ok(())
     } else {
         Err(format!(
-            "{window_name} не открыто: запуск от имени администратора отменён или недоступен (код {})",
+            "{window_name}: запуск от имени администратора отменён или недоступен (код {})",
             r as isize
         ))
     }
 }
 
-/// Launches the separate settings window with administrator rights (UAC).
-/// Returns a user-facing error when elevation was cancelled or unavailable.
-fn launch_settings_elevated() -> Result<(), String> {
-    launch_elevated_with_params("--settings", "Окно настроек")
+/// Launches the current executable as a plain (non-elevated) detached process
+/// with `args`. Used for the settings, rule-editor and quick-wizard windows:
+/// opening any of them never triggers UAC.
+fn launch_plain_with_args(args: &[String], fail_prefix: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command as ProcCommand, Stdio};
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Не удалось определить путь к FileGuard: {e}"))?;
+    let mut cmd = ProcCommand::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{fail_prefix}: {e}"))
 }
 
-/// Launches the separate rule-editor window with administrator rights (UAC).
-fn launch_rule_editor_elevated(launch: &RuleEditorLaunch) -> Result<(), String> {
-    let params = rule_editor_command_line(launch);
-    launch_elevated_with_params(&params, "Окно правила защиты")
+/// Launches the separate settings window as a plain (non-elevated) process.
+/// Opening settings never triggers UAC: the window shows the stored values
+/// immediately, and elevation is requested only when the user saves a change
+/// (`--apply-settings`, see [`parse_apply_settings`]). Failure to spawn is
+/// returned as a user-facing message.
+fn launch_settings_plain() -> Result<(), String> {
+    launch_plain_with_args(&["--settings".to_string()], "Окно настроек не открыто")
+}
+
+/// Launches the separate rule-editor window WITHOUT elevation. The window
+/// prepares the rule locally; UAC is requested only when the user clicks
+/// «Создать правило» / «Сохранить изменения» (`--apply-rule`).
+fn launch_rule_editor_plain(launch: &RuleEditorLaunch) -> Result<(), String> {
+    launch_plain_with_args(&rule_editor_params(launch), "Окно правила защиты не открыто")
+}
+
+/// Launches the separate quick rule wizard (`--rule-wizard`) WITHOUT elevation.
+fn launch_rule_wizard_plain() -> Result<(), String> {
+    launch_plain_with_args(&["--rule-wizard".to_string()], "Окно быстрого создания правила не открыто")
+}
+
+/// Parses the elevated helper switches `--apply-settings <0|1> <days>`.
+/// Returns `Some((protection_enabled, retention_days))` when the process was
+/// started by the "Сохранить" button of a non-elevated settings window, which
+/// relaunches itself through UAC with exactly these arguments.
+fn parse_apply_settings(args: &[String]) -> Option<(bool, i64)> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].eq_ignore_ascii_case("--apply-settings") {
+            let enabled = match args.get(i + 1)?.as_str() {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            };
+            let days: i64 = args.get(i + 2)?.parse().ok()?;
+            if days < 0 {
+                return None;
+            }
+            return Some((enabled, days));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when the current process token is elevated (started through UAC or
+/// from an already elevated parent). The rule editor and wizard use this to
+/// decide whether a save can go straight to the service or must be handed to
+/// the elevated `--apply-rule` helper.
+fn is_process_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: the token handle is opened for the current process, queried for
+    // a fixed-size TOKEN_ELEVATION value and closed before returning.
+    unsafe {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 || tok.is_null() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len: u32 = 0;
+        let ok = GetTokenInformation(
+            tok,
+            TokenElevation,
+            &mut elev as *mut TOKEN_ELEVATION as *mut core::ffi::c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        CloseHandle(tok);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+/// Request written to a temporary JSON file by the non-elevated rule editor
+/// (or quick wizard) and executed by the elevated `--apply-rule` helper.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ApplyRuleRequest {
+    /// `false` — add a new rule, `true` — update the rule with `id`.
+    #[serde(default)]
+    update: bool,
+    #[serde(default)]
+    id: u32,
+    rule: Rule,
+}
+
+/// Parses the elevated helper switches
+/// `--apply-rule <request.json> <result-file>`. The helper reads the rule,
+/// calls `add_rule`/`update_rule`, writes `ok` or `err:<message>` to the
+/// result file and exits without opening a window.
+fn parse_apply_rule(args: &[String]) -> Option<(String, String)> {
+    let idx = args
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case("--apply-rule"))?;
+    let request = args.get(idx + 1)?.clone();
+    let result = args.get(idx + 2)?.clone();
+    Some((request, result))
+}
+
+/// Executes one `--apply-rule` request against the service (synchronous).
+fn apply_rule_from_file(request_path: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(request_path)
+        .map_err(|e| format!("Не удалось прочитать задание правила: {e}"))?;
+    let mut req: ApplyRuleRequest = serde_json::from_str(&text)
+        .map_err(|e| format!("Некорректное задание правила: {e}"))?;
+    let op = 1;
+    let cmd = if req.update {
+        req.rule.id = req.id;
+        Command::UpdateRule { op, rule: req.rule }
+    } else {
+        req.rule.id = 0;
+        Command::AddRule { op, rule: req.rule }
+    };
+    ipc::execute_sync(cmd)
+}
+
+/// State of a rule save waiting for the elevated `--apply-rule` helper.
+struct ElevatedRuleSave {
+    request_path: std::path::PathBuf,
+    result_path: std::path::PathBuf,
+    started: Instant,
+}
+
+/// Hands the edited rule to an elevated helper process: writes the request to
+/// a temp JSON file and starts `--apply-rule` through UAC. Returns the paths
+/// needed to pick up the helper's result file.
+fn launch_rule_apply_elevated(rule: &Rule, kind: EditorKind) -> Result<ElevatedRuleSave, String> {
+    let stamp = chrono::Local::now().timestamp_millis();
+    let pid = std::process::id();
+    let base = std::env::temp_dir();
+    let request_path = base.join(format!("fileguard-apply-rule-{pid}-{stamp}.json"));
+    let result_path = base.join(format!("fileguard-apply-rule-{pid}-{stamp}.res"));
+    let req = ApplyRuleRequest {
+        update: matches!(kind, EditorKind::Edit(_)),
+        id: match kind {
+            EditorKind::Edit(id) => id,
+            EditorKind::New => 0,
+        },
+        rule: rule.clone(),
+    };
+    let payload = serde_json::to_string(&req)
+        .map_err(|e| format!("Не удалось подготовить правило: {e}"))?;
+    std::fs::write(&request_path, payload)
+        .map_err(|e| format!("Не удалось записать задание правила: {e}"))?;
+    let params = format!(
+        "--apply-rule {} {}",
+        quote_windows_arg(&request_path.to_string_lossy()),
+        quote_windows_arg(&result_path.to_string_lossy()),
+    );
+    match launch_elevated_with_params(&params, "Сохранение правила защиты") {
+        Ok(()) => Ok(ElevatedRuleSave {
+            request_path,
+            result_path,
+            started: Instant::now(),
+        }),
+        Err(e) => {
+            let _ = std::fs::remove_file(&request_path);
+            Err(e)
+        }
+    }
 }
 
 /// Acquires the session-local single-instance mutex. Returns `None` when
@@ -344,6 +553,10 @@ fn acquire_settings_instance() -> Option<windows_sys::Win32::Foundation::HANDLE>
 
 fn acquire_rule_editor_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
     acquire_single_instance_named("Local\\FileGuardGuiRuleEditorInstance")
+}
+
+fn acquire_rule_wizard_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    acquire_single_instance_named("Local\\FileGuardGuiRuleWizardInstance")
 }
 
 fn is_drive_root(p: &str) -> bool {
@@ -477,23 +690,26 @@ fn time_full(ms: i64) -> String {
     }
 }
 
+/// Foreground/background pair for the access mode of a rule. Paper Ledger tag
+/// semantics: "ask" is the gold call-to-action, allow is patina (outlined),
+/// deny-all is vermilion, deny-listed and trusted-only are ink/neutral tags.
 fn mode_color(mode: u32) -> (Color32, Color32) {
     match mode {
-        FG_MODE_DENY_ALL => (RED, RED_DARK),
-        FG_MODE_ALLOW_LISTED => (GREEN, GREEN_DARK),
-        FG_MODE_DENY_LISTED => (AMBER, AMBER_DARK),
-        FG_MODE_ASK => (CYAN, Color32::from_rgb(14, 62, 86)),
-        FG_MODE_TRUSTED_ONLY => (VIOLET, Color32::from_rgb(55, 42, 100)),
-        _ => (MUTED, CARD),
+        FG_MODE_DENY_ALL => (col_vermilion_deep(), col_vermilion_pale()),
+        FG_MODE_ALLOW_LISTED => (col_patina_deep(), col_patina_pale()),
+        FG_MODE_DENY_LISTED => (col_ink(), col_neutral_bg()),
+        FG_MODE_ASK => (col_on_gold(), col_gold()),
+        FG_MODE_TRUSTED_ONLY => (col_ink(), col_neutral_bg()),
+        _ => (col_muted(), col_card()),
     }
 }
 
 fn kind_color(kind: &str) -> (Color32, Color32) {
     match kind {
-        "file" => (CYAN, Color32::from_rgb(14, 62, 86)),
-        "folder" => (AMBER, AMBER_DARK),
-        "disk" => (VIOLET, Color32::from_rgb(55, 42, 100)),
-        _ => (MUTED, CARD),
+        "file" => (col_ink(), col_neutral_bg()),
+        "folder" => (col_ink(), col_neutral_bg()),
+        "disk" => (col_ink(), col_neutral_bg()),
+        _ => (col_muted(), col_card()),
     }
 }
 
@@ -582,12 +798,36 @@ fn apply_dwm_corners(hwnd: isize, maximized: bool) {
 // Reusable widgets
 // ---------------------------------------------------------------------------
 
+/// Display face (Bahnschrift / DIN-like) used for page titles, KPI values and
+/// card headings — the "instrument" voice of the Paper Ledger design.
+pub fn display_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("display".into()))
+}
+
+/// Monospace face (Consolas) for labels, timestamps, paths and tags.
+pub fn mono_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+/// A paper sheet: raised paper, hairline rule border, crisp 4 px corners.
 fn card_frame() -> Frame {
     Frame::NONE
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(16))
+        .fill(col_card())
+        .stroke(Stroke::new(1.0, col_border()))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::same(14))
+}
+
+/// A full-width 1 px ledger rule (`col_border`) with the standard 6 pt gap on
+/// both sides. Replaces egui's default separator inside cards and forms.
+fn hairline(ui: &mut Ui) {
+    ui.add_space(6.0);
+    let (r, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 1.0),
+        Sense::hover(),
+    );
+    ui.painter().rect_filled(r, CornerRadius::ZERO, col_border());
+    ui.add_space(6.0);
 }
 
 /// A card whose content always uses a plain left-aligned vertical layout, even
@@ -604,42 +844,48 @@ fn card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// Small rounded status label with a fixed height, painted directly so it does
-/// not stretch in horizontal rows.
+/// Small paper tag: monospace uppercase label, 2 px corners, never stretches
+/// in horizontal rows because it is painted directly.
 fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
-    let font = FontId::proportional(11.5);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
-    let pad = egui::vec2(7.0, 2.0);
-    let size = egui::vec2(galley.size().x + pad.x * 2.0, 16.0 + pad.y * 2.0);
+    let font = mono_font(9.5);
+    let galley = ui.painter().layout_no_wrap(ensure_upper(text), font, fg);
+    let pad_x = 5.0;
+    let size = egui::vec2(galley.size().x + pad_x * 2.0, 17.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
-    let text_pos = egui::pos2(rect.left() + pad.x, rect.center().y - galley.size().y / 2.0);
+    ui.painter().rect_filled(rect, CornerRadius::same(2), bg);
+    let text_pos = egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley, fg);
 }
 
 /// Same as [`badge`], but with a coloured status dot before the label. The dot
 /// is part of the same widget, so a wrapping row never separates them.
 fn badge_dot(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, dot: Color32) {
-    let font = FontId::proportional(11.5);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
-    let pad = egui::vec2(8.0, 2.5);
-    let dot_area = 11.0;
-    let size = egui::vec2(galley.size().x + pad.x * 2.0 + dot_area, 17.0 + pad.y * 2.0);
+    let font = mono_font(9.5);
+    let galley = ui.painter().layout_no_wrap(ensure_upper(text), font, fg);
+    let pad_x = 6.0;
+    let dot_area = 10.0;
+    let size = egui::vec2(galley.size().x + pad_x * 2.0 + dot_area, 18.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    ui.painter().rect_filled(rect, CornerRadius::same(2), bg);
     ui.painter().circle_filled(
-        egui::pos2(rect.left() + pad.x + 3.0, rect.center().y),
-        3.0,
+        egui::pos2(rect.left() + pad_x + 2.5, rect.center().y),
+        2.8,
         dot,
     );
     ui.painter().galley(
         egui::pos2(
-            rect.left() + pad.x + dot_area,
+            rect.left() + pad_x + dot_area,
             rect.center().y - galley.size().y / 2.0,
         ),
         galley,
         fg,
     );
+}
+
+/// Uppercases ASCII/lowercase Cyrillic for tag labels; tags are always drawn
+/// in the monospace small-caps style of the design.
+fn ensure_upper(text: &str) -> String {
+    text.to_uppercase()
 }
 
 // ---------------------------------------------------------------------------
@@ -668,12 +914,12 @@ fn caption_button(ui: &mut Ui, kind: CaptionKind, maximized: bool) -> bool {
     // the restore glyph's masking square exactly matched to the button fill).
     let bg = match kind {
         CaptionKind::Close => {
-            let target = if pressed { CLOSE_PRESSED } else { CLOSE_HOVER };
-            mix_color(TITLEBAR_BG, target, hover)
+            let target = if pressed { col_close_pressed() } else { col_close_hover() };
+            mix_color(col_titlebar_bg(), target, hover)
         }
         _ => {
-            let a = if pressed { 0.16 } else { 0.09 } * hover;
-            mix_color(TITLEBAR_BG, Color32::WHITE, a)
+            let pressed_bg = col_active();
+            mix_color(col_titlebar_bg(), pressed_bg, if pressed { hover } else { hover * 0.8 })
         }
     };
     let painter = ui.painter();
@@ -683,8 +929,8 @@ fn caption_button(ui: &mut Ui, kind: CaptionKind, maximized: bool) -> bool {
 
     let center = rect.center();
     let icon_color = match kind {
-        CaptionKind::Close if hover > 0.35 => Color32::WHITE,
-        _ => mix_color(Color32::from_rgb(206, 216, 232), Color32::WHITE, hover),
+        CaptionKind::Close if hover > 0.35 => Color32::from_rgb(255, 255, 255),
+        _ => mix_color(col_text(), col_ink(), hover),
     };
     let stroke = Stroke::new(1.15, icon_color);
     match kind {
@@ -732,14 +978,12 @@ fn caption_button(ui: &mut Ui, kind: CaptionKind, maximized: bool) -> bool {
     resp.on_hover_text(tip).clicked()
 }
 
+/// The one primary action on a surface: gold cap with ink label.
 fn accent_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(
-        RichText::new(text.to_owned())
-            .color(Color32::WHITE)
-            .strong(),
-    )
-    .fill(ACCENT)
-    .corner_radius(CornerRadius::same(7))
+    egui::Button::new(RichText::new(text.to_owned()).color(col_on_gold()).strong())
+        .fill(col_gold())
+        .stroke(Stroke::new(1.0, col_gold_deep()))
+        .corner_radius(CornerRadius::same(3))
 }
 
 /// Action button that opens an administrator window or workflow. The Windows
@@ -749,66 +993,102 @@ fn shielded_button(
     shield: Option<&egui::TextureHandle>,
     primary: bool,
 ) -> egui::Button<'static> {
-    let label = RichText::new(text.to_owned())
-        .color(Color32::WHITE)
-        .strong();
+    // The shield is a dark-on-light bitmap; on the gold primary cap it is
+    // still readable, on the paper secondary cap it matches the ink label.
+    let fg = if primary { col_on_gold() } else { col_ink() };
+    let label = RichText::new(text.to_owned()).color(fg).strong();
     let btn = match shield {
         Some(tex) => {
             let img = egui::Image::new(egui::load::SizedTexture::new(
                 tex.id(),
-                egui::vec2(17.0, 17.0),
+                egui::vec2(14.0, 15.0),
             ));
             egui::Button::new((img, label)).gap(5.0)
         }
         None => egui::Button::new(label),
     };
-    btn.fill(if primary {
-        ACCENT
+    let btn = if primary {
+        btn.fill(col_gold())
+            .stroke(Stroke::new(1.0, col_gold_deep()))
     } else {
-        Color32::from_rgb(36, 48, 69)
-    })
-    .corner_radius(CornerRadius::same(7))
+        btn
+    };
+    btn.corner_radius(CornerRadius::same(3))
 }
 
 /// Selectable tab used in the rule editor and the separate settings window.
-/// The active tab is filled with the accent colour so the current section is
-/// obvious at a glance.
+/// Flat paper tab: muted label, ink when active with a 2 px gold underline
+/// (the "ledger tab" of the instrument panel).
 fn tab_button(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
-    let fg = if active { Color32::WHITE } else { MUTED };
-    let fill = if active { ACCENT_DARK } else { CARD };
-    let stroke = if active {
-        Stroke::new(1.2, ACCENT)
+    let font = if active {
+        display_font(13.0)
     } else {
-        Stroke::new(1.0, BORDER)
+        display_font(13.0)
     };
-    ui.add(
-        egui::Button::new(RichText::new(text.to_owned()).size(13.0).strong().color(fg))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(egui::vec2(0.0, 34.0)),
-    )
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), if active { col_ink() } else { col_muted() });
+    let pad_x = 4.0;
+    let size = egui::vec2(galley.size().x + pad_x * 2.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = resp.hovered();
+    let fg = if active {
+        col_ink()
+    } else if hovered {
+        col_ink()
+    } else {
+        col_muted()
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(
+            Rect::from_min_max(
+                egui::pos2(rect.left(), rect.bottom() - 2.0),
+                egui::pos2(rect.right(), rect.bottom()),
+            ),
+            CornerRadius::ZERO,
+            col_gold(),
+        );
+    } else if hovered {
+        painter.rect_filled(
+            Rect::from_min_max(
+                egui::pos2(rect.left(), rect.bottom() - 1.0),
+                egui::pos2(rect.right(), rect.bottom()),
+            ),
+            CornerRadius::ZERO,
+            col_border_strong(),
+        );
+    }
+    painter.galley(
+        egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    resp
 }
 
+/// Destructive-action cap: vermilion with paper-white label.
 fn danger_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(
         RichText::new(text.to_owned())
-            .color(Color32::from_rgb(255, 235, 235))
+            .color(col_on_vermilion())
             .strong(),
     )
-    .fill(Color32::from_rgb(153, 27, 27))
-    .corner_radius(CornerRadius::same(7))
+    .fill(col_vermilion())
+    .stroke(Stroke::new(1.0, col_vermilion_deep()))
+    .corner_radius(CornerRadius::same(3))
 }
 
 /// Primary positive action ("Разрешить") of the notification window.
 fn success_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(
         RichText::new(text.to_owned())
-            .color(Color32::from_rgb(236, 253, 245))
+            .color(col_on_patina())
             .strong(),
     )
-    .fill(Color32::from_rgb(15, 118, 86))
-    .corner_radius(CornerRadius::same(7))
+    .fill(col_patina_solid())
+    .corner_radius(CornerRadius::same(3))
 }
 
 /// "Разрешить" button of a blocked notification. When `shield` is set, the
@@ -825,28 +1105,32 @@ fn allow_button(
 ) -> egui::Button<'static> {
     let text = RichText::new(label.to_owned())
         .size(size)
-        .color(Color32::from_rgb(236, 253, 245))
+        .color(col_on_gold())
         .strong();
     let btn = match shield {
         Some(tex) => {
             let img = egui::Image::new(egui::load::SizedTexture::new(
                 tex.id(),
-                egui::vec2(17.0, 17.0),
+                egui::vec2(13.0, 14.0),
             ));
             egui::Button::new((img, text)).gap(5.0)
         }
         None => egui::Button::new(text),
     };
-    btn.fill(Color32::from_rgb(15, 118, 86))
-        .corner_radius(CornerRadius::same(7))
+    // "Разрешить" is the primary action of the card: the same gold cap that is
+    // used everywhere else for the single main action (patina is reserved for
+    // a stored "allowed" state, not for a pending decision).
+    btn.fill(col_gold())
+        .stroke(Stroke::new(1.0, col_gold_deep()))
+        .corner_radius(CornerRadius::same(3))
 }
 
 /// "Оставить блокировку" button of a notification card (slightly smaller text
 /// so all three card buttons, including the shield icon, fit on one row).
+/// Secondary paper cap: no `.fill()` so the style's hover state shows through.
 fn card_keep_button(label: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.to_owned()).size(12.5).color(TEXT))
-        .fill(Color32::from_rgb(36, 48, 69))
-        .corner_radius(CornerRadius::same(7))
+    egui::Button::new(RichText::new(label.to_owned()).size(12.5).color(col_ink()))
+        .corner_radius(CornerRadius::same(3))
 }
 
 /// "В чёрный список" button of a notification card (same compact size).
@@ -854,11 +1138,12 @@ fn card_danger_button(label: &str) -> egui::Button<'static> {
     egui::Button::new(
         RichText::new(label.to_owned())
             .size(12.5)
-            .color(Color32::from_rgb(255, 235, 235))
+            .color(col_on_vermilion())
             .strong(),
     )
-    .fill(Color32::from_rgb(153, 27, 27))
-    .corner_radius(CornerRadius::same(7))
+    .fill(col_vermilion())
+    .stroke(Stroke::new(1.0, col_vermilion_deep()))
+    .corner_radius(CornerRadius::same(3))
 }
 
 fn short_time(ms: i64) -> String {
@@ -871,10 +1156,12 @@ fn short_time(ms: i64) -> String {
     }
 }
 
+/// Quiet secondary button ("ghost"): transparent cap, ink on paper. The style
+/// supplies the hover fill, so no `.fill()` override here.
 fn ghost_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_owned()).color(TEXT))
-        .fill(Color32::from_rgb(36, 48, 69))
-        .corner_radius(CornerRadius::same(7))
+    egui::Button::new(RichText::new(text.to_owned()).color(col_ink()))
+        .frame(false)
+        .corner_radius(CornerRadius::same(3))
 }
 
 /// Decision buttons of one pending request: [Разрешить] [Оставить блокировку]
@@ -913,43 +1200,185 @@ fn pending_buttons(
     action
 }
 
+/// Page header of the ledger: the application emblem in a framed stamp on the
+/// left, then the monospace crumb "FILEGUARD / 0N", a DIN-style display title
+/// and a muted one-line subtitle. The emblem gives every main screen a clear
+/// visual anchor instead of a bare, empty strip.
 fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(24.0).strong().color(TEXT));
-    ui.label(RichText::new(subtitle).size(13.0).color(MUTED));
-    ui.add_space(12.0);
+    let page = page_number_for_title(title);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (stamp, _) = ui.allocate_exact_size(egui::vec2(56.0, 56.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(stamp, CornerRadius::same(4), col_panel());
+        painter.rect_stroke(
+            stamp,
+            CornerRadius::same(4),
+            Stroke::new(1.0, col_border()),
+            StrokeKind::Inside,
+        );
+        // Short gold ledger mark in the corner of the stamp.
+        let mark = Rect::from_min_max(
+            egui::pos2(stamp.left() + 4.0, stamp.bottom() - 7.0),
+            egui::pos2(stamp.left() + 16.0, stamp.bottom() - 5.0),
+        );
+        painter.rect_filled(mark, CornerRadius::ZERO, col_gold());
+        draw_logo_at(painter, stamp.shrink(9.0));
+        ui.add_space(2.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(format!("FILEGUARD / {page}"))
+                        .font(mono_font(9.5))
+                        .color(col_faint()),
+                );
+                let (rule_rect, _) = ui.allocate_exact_size(egui::vec2(22.0, 8.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rule_rect.left(), rule_rect.center().y),
+                        egui::pos2(rule_rect.right(), rule_rect.center().y),
+                    ],
+                    Stroke::new(1.0, col_border_strong()),
+                );
+            });
+            ui.label(
+                RichText::new(title)
+                    .font(display_font(26.0))
+                    .color(col_ink()),
+            );
+            ui.label(RichText::new(subtitle).size(12.0).color(col_muted()));
+        });
+    });
+    ui.add_space(10.0);
+}
+
+/// Ledger page number for the crumb of [`page_header`].
+fn page_number_for_title(title: &str) -> &'static str {
+    match title {
+        "Обзор" => "01",
+        "Защищённые файлы" => "02",
+        "Правила доступа" => "03",
+        "Мониторинг" => "04",
+        "Статистика" => "05",
+        "История событий" => "06",
+        _ => "00",
+    }
+}
+
+/// Section heading inside a page: display face with a hairline rule that runs
+/// to the right edge (`.section` in the design).
+fn section_header(ui: &mut Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(
+            RichText::new(title)
+                .font(display_font(14.0))
+                .color(col_ink()),
+        );
+        let rest = ui.available_width().max(0.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(rest, 14.0), Sense::hover());
+        let y = rect.center().y.round() + 0.5;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), y),
+                egui::pos2(rect.right(), y),
+            ],
+            Stroke::new(1.0, col_border()),
+        );
+    });
+    ui.add_space(4.0);
 }
 
 fn card_title(ui: &mut Ui, title: &str) {
-    ui.label(RichText::new(title).size(15.5).strong().color(TEXT));
+    ui.label(
+        RichText::new(title)
+            .font(display_font(15.5))
+            .color(col_ink()),
+    );
     ui.add_space(8.0);
 }
 
+/// KPI tile: monospace label, big display number, one-line hint and a 2 px
+/// accent rule along the bottom — a paper instrument readout.
 fn stat_card(ui: &mut Ui, title: &str, value: &str, hint: &str, accent: Color32) {
     card(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.set_min_height(86.0);
-        ui.label(RichText::new(title).size(12.5).color(MUTED));
-        ui.add_space(4.0);
-        ui.label(RichText::new(value).size(26.0).strong().color(accent));
+        ui.label(
+            RichText::new(ensure_upper(title))
+                .font(mono_font(9.5))
+                .color(col_faint()),
+        );
         ui.add_space(2.0);
-        ui.label(RichText::new(hint).size(11.5).color(MUTED));
+        ui.label(RichText::new(value).font(display_font(30.0)).color(accent));
+        ui.add_space(1.0);
+        ui.label(RichText::new(hint).size(11.0).color(col_muted()));
+        ui.add_space(6.0);
+        let w = ui.available_width().max(0.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 2.0), Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(1), col_bar_track());
+        let seg = egui::Rect::from_min_size(rect.min, egui::vec2((w * 0.38).max(12.0), 2.0));
+        ui.painter().rect_filled(seg, CornerRadius::same(1), accent);
     });
 }
 
+/// Key/value row of a specification sheet: muted key on the left, monospace
+/// ink value right-aligned in the second column.
 fn kv_row(ui: &mut Ui, key: &str, value: &str) {
-    ui.label(RichText::new(key).size(12.5).color(MUTED));
-    ui.label(RichText::new(value).size(12.5).color(TEXT));
+    ui.label(RichText::new(key).size(12.0).color(col_muted()));
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(value)
+                    .font(mono_font(11.5))
+                    .color(col_ink()),
+            )
+            .truncate(),
+        );
+    });
     ui.end_row();
 }
 
 fn status_dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.5, color);
+    ui.painter().circle_filled(rect.center(), 3.2, color);
 }
 
+/// Status cell of the ledger table: a small dot and a coloured verdict word
+/// (vermilion for denials, patina for allows), painted as one unit.
+fn state_cell(ui: &mut Ui, allowed: bool) {
+    let (label, color, dot) = if allowed {
+        ("Разрешено", col_patina_deep(), col_patina())
+    } else {
+        ("Заблокировано", col_vermilion_deep(), col_vermilion())
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(12.0), color);
+    let size = egui::vec2(galley.size().x + 14.0, 18.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.circle_filled(egui::pos2(rect.left() + 3.5, rect.center().y), 3.0, dot);
+    painter.galley(
+        egui::pos2(
+            rect.left() + 13.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+}
+
+/// Ledger table of kernel events: monospace uppercase heads, hairline rows,
+/// ink paths, muted reasons. Scrolls horizontally when the window is narrow.
 fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
     if events.is_empty() {
-        ui.label(RichText::new("Событий пока нет").size(13.0).color(MUTED));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Событий пока нет").size(12.0).color(col_muted()));
+        ui.add_space(4.0);
         return;
     }
     ScrollArea::horizontal()
@@ -958,8 +1387,7 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
         .show(ui, |ui| {
             egui::Grid::new("fg_events_grid")
                 .num_columns(10)
-                .striped(true)
-                .spacing([14.0, 7.0])
+                .spacing([12.0, 5.0])
                 .show(ui, |ui| {
                     for h in [
                         "Время",
@@ -973,24 +1401,29 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
                         "Правило",
                         "Причина",
                     ] {
-                        ui.label(RichText::new(h).size(12.0).color(MUTED).strong());
+                        ui.label(
+                            RichText::new(ensure_upper(h))
+                                .font(mono_font(9.5))
+                                .color(col_faint()),
+                        );
                     }
                     ui.end_row();
                     for e in events {
                         ui.label(
                             RichText::new(time_full(e.timestamp_ms))
-                                .size(12.0)
-                                .color(MUTED),
+                                .font(mono_font(10.5))
+                                .color(col_muted()),
                         );
-                        if e.decision == FG_DECISION_DENY {
-                            badge(ui, "Заблокировано", RED, RED_DARK);
-                        } else {
-                            badge(ui, "Разрешено", GREEN, GREEN_DARK);
-                        }
+                        state_cell(ui, e.decision != FG_DECISION_DENY);
                         let pname = proc_short(&e.process);
                         let r = ui.add_sized(
                             [120.0, 18.0],
-                            egui::Label::new(RichText::new(pname).size(12.5)).truncate(),
+                            egui::Label::new(
+                                RichText::new(pname)
+                                    .font(mono_font(11.5))
+                                    .color(col_ink()),
+                            )
+                            .truncate(),
                         );
                         let tip = if e.process.is_empty() {
                             "Процесс не определён (системный/сетевой запрос)".to_string()
@@ -998,7 +1431,11 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
                             e.process.clone()
                         };
                         let _ = r.on_hover_text(tip);
-                        ui.label(RichText::new(e.pid.to_string()).size(12.0).color(MUTED));
+                        ui.label(
+                            RichText::new(e.pid.to_string())
+                                .font(mono_font(10.5))
+                                .color(col_muted()),
+                        );
                         let user_txt = if e.user_name.is_empty() {
                             "не определён".to_string()
                         } else {
@@ -1007,9 +1444,13 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
                         let r = ui.add_sized(
                             [140.0, 18.0],
                             egui::Label::new(
-                                RichText::new(&user_txt)
-                                    .size(12.0)
-                                    .color(if e.user_name.is_empty() { MUTED } else { TEXT }),
+                                RichText::new(&user_txt).size(12.0).color(
+                                    if e.user_name.is_empty() {
+                                        col_muted()
+                                    } else {
+                                        col_text()
+                                    },
+                                ),
                             )
                             .truncate(),
                         );
@@ -1019,18 +1460,24 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
                             format!("{user_txt}\nSID: {}", e.user_sid)
                         };
                         let _ = r.on_hover_text(user_tip);
-                        ui.label(RichText::new(operation_name(e.operation)).size(12.5));
+                        ui.label(RichText::new(operation_name(e.operation)).size(12.0));
                         let mask_txt = access_mask_names(e.access_mask);
                         let r = ui.add_sized(
                             [150.0, 18.0],
-                            egui::Label::new(RichText::new(&mask_txt).size(12.0).color(MUTED))
-                                .truncate(),
+                            egui::Label::new(
+                                RichText::new(&mask_txt).size(11.5).color(col_muted()),
+                            )
+                            .truncate(),
                         );
                         let _ = r.on_hover_text(mask_txt);
                         let r = ui.add_sized(
-                            [320.0, 18.0],
-                            egui::Label::new(RichText::new(&e.path).size(12.0).color(TEXT))
-                                .truncate(),
+                            [300.0, 18.0],
+                            egui::Label::new(
+                                RichText::new(&e.path)
+                                    .font(mono_font(11.5))
+                                    .color(col_ink()),
+                            )
+                            .truncate(),
                         );
                         let _ = r.on_hover_text(&e.path);
                         let rule_txt = if e.rule_name.is_empty() {
@@ -1040,18 +1487,18 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
                         };
                         let r = ui.add_sized(
                             [140.0, 18.0],
-                            egui::Label::new(RichText::new(&rule_txt).size(12.5)).truncate(),
+                            egui::Label::new(RichText::new(&rule_txt).size(12.0)).truncate(),
                         );
                         let _ = r.on_hover_text(rule_txt);
                         let mut reason = reason_name(e.reason).to_string();
                         if e.flags & FG_EVENT_FLAG_NEEDS_CONFIRMATION != 0 {
                             reason.push_str(" · запрос");
                         }
-                        ui.label(RichText::new(reason).size(12.0).color(
+                        ui.label(RichText::new(reason).size(11.5).color(
                             if e.decision == FG_DECISION_DENY {
-                                RED
+                                col_vermilion_deep()
                             } else {
-                                MUTED
+                                col_muted()
                             },
                         ));
                         ui.end_row();
@@ -1060,6 +1507,8 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
         });
 }
 
+/// One horizontal bar of a breakdown: truncated label, recessed track with a
+/// flat fill, right-aligned monospace value. `color` is the fill colour.
 fn bar_row(
     ui: &mut Ui,
     label: &str,
@@ -1069,33 +1518,57 @@ fn bar_row(
     suffix: &str,
     tooltip: &str,
 ) {
+    let frac = if max > 0 {
+        (value as f32 / max as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let text = if suffix.is_empty() {
+        fmt_num(value)
+    } else {
+        format!("{}  {suffix}", fmt_num(value))
+    };
+    let h = 18.0;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         let r = ui.add_sized(
-            [165.0, 18.0],
-            egui::Label::new(RichText::new(label).size(12.5)).truncate(),
+            [136.0, h],
+            egui::Label::new(
+                RichText::new(label)
+                    .font(mono_font(11.0))
+                    .color(col_text()),
+            )
+            .truncate(),
         );
         if !tooltip.is_empty() {
             let _ = r.on_hover_text(tooltip);
         }
-        let frac = if max > 0 {
-            (value as f32 / max as f32).clamp(0.0, 1.0)
+        let val_w = 56.0;
+        let track_w = (ui.available_width() - val_w - 6.0).clamp(40.0, 320.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(track_w, h), Sense::hover());
+        let track = Rect::from_center_size(rect.center(), egui::vec2(track_w, 8.0));
+        let painter = ui.painter();
+        painter.rect_filled(track, CornerRadius::same(1), col_bar_track());
+        let fill_w = if frac > 0.0 {
+            (track_w * frac).max(2.0)
         } else {
             0.0
         };
-        let text = if suffix.is_empty() {
-            fmt_num(value)
-        } else {
-            format!("{}  {suffix}", fmt_num(value))
-        };
-        // Shrink the bar to the space left in the column (two-column layout on
-        // the 960 px minimum window width leaves ~300 px per card).
-        let bar_w = (ui.available_width() - 2.0).clamp(80.0, 260.0);
-        ui.add(
-            egui::ProgressBar::new(frac)
-                .desired_width(bar_w)
-                .fill(color)
-                .corner_radius(CornerRadius::same(4))
-                .text(RichText::new(text).size(12.0)),
+        if fill_w > 0.0 {
+            let fill = Rect::from_min_size(track.min, egui::vec2(fill_w, 8.0));
+            painter.rect_filled(fill, CornerRadius::same(1), color);
+        }
+        let (vrect, _) = ui.allocate_exact_size(egui::vec2(val_w, h), Sense::hover());
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text, mono_font(10.5), col_muted());
+        ui.painter().galley(
+            egui::pos2(
+                vrect.right() - galley.size().x,
+                vrect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            col_muted(),
         );
     });
 }
@@ -1105,8 +1578,8 @@ fn empty_state(ui: &mut Ui, title: &str, hint: &str) {
         ui.set_min_width(ui.available_width());
         ui.vertical_centered(|ui| {
             ui.add_space(18.0);
-            ui.label(RichText::new(title).size(16.0).strong().color(TEXT));
-            ui.label(RichText::new(hint).size(13.0).color(MUTED));
+            ui.label(RichText::new(title).font(display_font(16.0)).color(col_ink()));
+            ui.label(RichText::new(hint).size(12.0).color(col_muted()));
             ui.add_space(18.0);
         });
     });
@@ -1192,31 +1665,44 @@ impl SettingsTab {
     }
 }
 
-/// Sections of the rule editor. The tabs replace one long scroll: every
-/// section (including access profiles) is visible in the tab strip.
+/// Sections of the rule editor. Applications and per-object exceptions live
+/// together on one tab: there is no separate "profiles" concept.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditorTab {
     General,
     Objects,
     Apps,
-    Profiles,
 }
 
 impl EditorTab {
-    const ALL: [EditorTab; 4] = [
-        EditorTab::General,
-        EditorTab::Objects,
-        EditorTab::Apps,
-        EditorTab::Profiles,
-    ];
+    const ALL: [EditorTab; 3] = [EditorTab::General, EditorTab::Objects, EditorTab::Apps];
 
     fn title(self) -> &'static str {
         match self {
             EditorTab::General => "Основное",
             EditorTab::Objects => "Защищаемые объекты",
-            EditorTab::Apps => "Приложения",
-            EditorTab::Profiles => "Профили доступа",
+            EditorTab::Apps => "Приложения и исключения",
         }
+    }
+}
+
+/// Access modes offered in the editor, from the strictest to the most
+/// permissive, each explained by `mode_description`.
+const EDITOR_MODES: [u32; 4] = [
+    FG_MODE_DENY_ALL,
+    FG_MODE_ALLOW_LISTED,
+    FG_MODE_DENY_LISTED,
+    FG_MODE_ASK,
+];
+
+/// Short badge text for a rule mode in the editor.
+fn mode_tag(mode: u32) -> &'static str {
+    match mode {
+        FG_MODE_DENY_ALL => "никому нельзя",
+        FG_MODE_ALLOW_LISTED | FG_MODE_TRUSTED_ONLY => "только из списка",
+        FG_MODE_DENY_LISTED => "всем, кроме списка",
+        FG_MODE_ASK => "список сразу, остальные — с вопросом",
+        _ => "",
     }
 }
 
@@ -1262,17 +1748,89 @@ impl StatsRange {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EditorKind {
     New,
     Edit(u32),
 }
 
+/// Step of the quick rule wizard (all steps live in one integrated window).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WizardStep {
+    Target,
+    Mode,
+    Apps,
+    Summary,
+}
+
+impl WizardStep {
+    const ALL: [WizardStep; 4] = [
+        WizardStep::Target,
+        WizardStep::Mode,
+        WizardStep::Apps,
+        WizardStep::Summary,
+    ];
+
+    fn number(self) -> &'static str {
+        match self {
+            WizardStep::Target => "1",
+            WizardStep::Mode => "2",
+            WizardStep::Apps => "3",
+            WizardStep::Summary => "4",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            WizardStep::Target => "Объект",
+            WizardStep::Mode => "Уровень доступа",
+            WizardStep::Apps => "Приложения",
+            WizardStep::Summary => "Итог",
+        }
+    }
+}
+
+/// Next step of the quick wizard for a rule in `mode`:
+/// «Запретить всем» skips the application list and goes straight to the
+/// summary; all other modes pass through the application step.
+fn wizard_next_step(step: WizardStep, mode: u32) -> WizardStep {
+    match step {
+        WizardStep::Target => WizardStep::Mode,
+        WizardStep::Mode => {
+            if mode == FG_MODE_DENY_ALL {
+                WizardStep::Summary
+            } else {
+                WizardStep::Apps
+            }
+        }
+        WizardStep::Apps => WizardStep::Summary,
+        WizardStep::Summary => WizardStep::Summary,
+    }
+}
+
+/// Previous step of the quick wizard for a rule in `mode`.
+fn wizard_prev_step(step: WizardStep, mode: u32) -> WizardStep {
+    match step {
+        WizardStep::Target => WizardStep::Target,
+        WizardStep::Mode => WizardStep::Target,
+        WizardStep::Apps => WizardStep::Mode,
+        WizardStep::Summary => {
+            if mode == FG_MODE_DENY_ALL {
+                WizardStep::Mode
+            } else {
+                WizardStep::Apps
+            }
+        }
+    }
+}
+
 struct RuleEditor {
     kind: EditorKind,
     rule: Rule,
-    /// Currently visible editor tab (all sections are always listed above).
+    /// Currently visible editor tab (ignored by the quick wizard).
     tab: EditorTab,
+    /// Current step of the quick wizard (ignored by the full editor).
+    wizard_step: WizardStep,
     new_process: String,
     manual_path: String,
     manual_kind: String,
@@ -1283,6 +1841,8 @@ struct RuleEditor {
     new_grant_process: String,
     error: Option<String>,
     pending_op: Option<u64>,
+    /// Set while an elevated `--apply-rule` helper is saving this rule.
+    elevated: Option<ElevatedRuleSave>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,10 +2031,18 @@ fn notif_button_flags(
             let t = "Правило этого события больше не существует";
             (false, false, t, t)
         }
+        // «Запретить всем» can still be relaxed for one application through
+        // a per-object exception, which changes the rule: only a client that
+        // may manage rules gets the «Разрешить» action. Blacklisting an
+        // already-denied process needs no action.
         Some(FG_MODE_DENY_ALL) => (
+            can_manage,
             false,
-            false,
-            "Правило «Запретить всем» не разрешает доступ ни одному процессу",
+            if can_manage {
+                ""
+            } else {
+                "Разрешение доступа по правилу «Запретить всем» требует прав администратора: служба не выдала этому клиенту права управления"
+            },
             "Правило «Запретить всем» уже блокирует все процессы",
         ),
         Some(FG_MODE_ASK) if ask => (
@@ -1553,8 +2121,12 @@ fn resolve_process_icon_path(process: &str) -> String {
 /// applications listed in a card's «Процессы» row, depending on the rule mode.
 fn process_access_right(mode: u32) -> (&'static str, Color32, Color32) {
     match mode {
-        FG_MODE_DENY_LISTED => ("Доступ запрещён", RED, RED_DARK),
-        _ => ("Доступ разрешён", GREEN, GREEN_DARK),
+        FG_MODE_DENY_LISTED => (
+            "Доступ запрещён",
+            col_vermilion_deep(),
+            col_vermilion_pale(),
+        ),
+        _ => ("Доступ разрешён", col_patina_deep(), col_patina_pale()),
     }
 }
 
@@ -1625,11 +2197,17 @@ fn draw_exe_icon(
     size: f32,
 ) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
-    let radius = (size * 0.22).round().clamp(2.0, 40.0) as u8;
+    let radius = (size * 0.18).round().clamp(2.0, 40.0) as u8;
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(radius),
-        Color32::from_rgb(31, 42, 62),
+        col_input(),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(1.0, col_border()),
+        StrokeKind::Inside,
     );
     let tex = exe_texture(icons, ui.ctx(), path, 64);
     if let Some(tex) = tex {
@@ -1651,15 +2229,15 @@ fn draw_exe_icon(
             .find(|c| c.is_alphanumeric())
             .map(|c| c.to_uppercase().next().unwrap_or('?'))
             .unwrap_or('?');
-        let palette = [
-            Color32::from_rgb(59, 130, 246),
-            Color32::from_rgb(16, 185, 129),
-            Color32::from_rgb(245, 158, 11),
-            Color32::from_rgb(139, 92, 246),
-            Color32::from_rgb(236, 72, 153),
-            Color32::from_rgb(14, 165, 233),
+        // Paper Ledger tile: ink, patina, gold or neutral plate with a
+        // contrasting letter (never a rainbow palette).
+        let variants = [
+            (col_ink(), col_bg()),
+            (col_patina_solid(), col_on_patina()),
+            (col_gold(), col_on_gold()),
+            (col_neutral(), col_bg()),
         ];
-        let col = palette[(hash_str(&name) as usize) % palette.len()];
+        let (col, fg) = variants[(hash_str(&name) as usize) % variants.len()];
         let r = rect.shrink(size * 0.1);
         ui.painter()
             .rect_filled(r, CornerRadius::same(radius.saturating_sub(1)), col);
@@ -1667,8 +2245,8 @@ fn draw_exe_icon(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             letter.to_string(),
-            FontId::proportional((size * 0.46).max(11.0)),
-            Color32::WHITE,
+            display_font((size * 0.46).max(11.0)),
+            fg,
         );
     }
 }
@@ -1681,10 +2259,10 @@ fn notif_rows(item: &NotifItem) -> usize {
 /// Fixed height of one notification card in logical points. It depends only
 /// on the number of object rows (1..=3), so merging new objects into a card
 /// changes its height once and never flickers. Two 3-row cards plus the gap
-/// (388 + 10 + 388 = 786 pt) still fit a 816 pt work area; a third card is
-/// only shown when the work area is tall enough (see `notif_fit_count`).
+/// (298 + 10 + 298 = 606 pt) fit comfortably into a 816 pt work area; a third
+/// card is only shown when the work area is tall enough (see `notif_fit_count`).
 fn notif_card_height(item: &NotifItem) -> f32 {
-    304.0 + notif_rows(item) as f32 * NOTIF_ROW_H
+    214.0 + notif_rows(item) as f32 * NOTIF_ROW_H
 }
 
 /// Remaining auto-close time of a plain-denial card, rounded up to whole
@@ -1831,49 +2409,52 @@ fn draw_notification_card(
     let mut action: Option<NotifAction> = None;
     let card = ui.max_rect();
     let ask = item.kind == NotifKind::Ask;
-    let accent = if ask { AMBER } else { RED };
-    let badge_bg = if ask { AMBER_DARK } else { RED_DARK };
-    let badge_fg = if ask {
-        Color32::from_rgb(253, 230, 138)
-    } else {
-        Color32::from_rgb(254, 226, 226)
-    };
-    let card_bg = if ask {
-        Color32::from_rgb(22, 27, 41)
-    } else {
-        Color32::from_rgb(27, 22, 34)
-    };
+    // Paper Ledger notification: a raised paper sheet with an edge frame at
+    // 8 px corners; the verdict is carried by the tag and the display title,
+    // never by a tinted card background.
     {
         let painter = ui.painter();
-        painter.rect_filled(card, CornerRadius::same(18), card_bg);
+        painter.rect_filled(card, CornerRadius::same(8), col_panel());
         painter.rect_stroke(
-            card.shrink(0.75),
-            CornerRadius::same(17),
-            Stroke::new(1.5, accent),
+            card.shrink(0.5),
+            CornerRadius::same(8),
+            Stroke::new(1.0, col_edge()),
             egui::StrokeKind::Inside,
         );
     }
-    let inner = card.shrink2(egui::vec2(16.0, 14.0));
+    let inner = card.shrink2(egui::vec2(12.0, 8.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         ui.set_clip_rect(inner);
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
 
-        // ---- header: FileGuard logo + name + close
+        // ---- top row: verdict tag, application, time, close
         ui.horizontal(|ui| {
-            draw_logo(ui, 34.0);
-            ui.add_space(1.0);
-            ui.label(RichText::new("FileGuard").size(15.5).strong().color(TEXT));
-            ui.label(
-                RichText::new("ЗАЩИТА ФАЙЛОВ")
-                    .size(9.5)
-                    .strong()
-                    .color(Color32::from_rgb(140, 174, 236)),
+            ui.spacing_mut().item_spacing.x = 7.0;
+            if ask {
+                badge(ui, "Запрос доступа", col_on_gold(), col_gold());
+            } else {
+                badge(ui, "Запрещено", col_vermilion_deep(), col_vermilion_pale());
+            }
+            let app_name = if item.process.trim().is_empty() {
+                "Системный запрос".to_string()
+            } else {
+                proc_short(&item.process)
+            };
+            ui.add_sized(
+                [ui.available_width() - 96.0, 16.0],
+                egui::Label::new(
+                    RichText::new(&app_name)
+                        .font(mono_font(10.0))
+                        .color(col_muted()),
+                )
+                .truncate(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let close = egui::Button::new(RichText::new("✕").size(11.5).color(MUTED))
-                    .fill(Color32::TRANSPARENT)
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(egui::vec2(22.0, 22.0));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let close = egui::Button::new(RichText::new("✕").size(10.5).color(col_muted()))
+                    .frame(false)
+                    .corner_radius(CornerRadius::same(3))
+                    .min_size(egui::vec2(20.0, 20.0));
                 // No hover tooltips inside the notification card: the child
                 // viewport is only as tall as the cards, so a popup would be
                 // clipped by the window edges and overlap neighbouring cards.
@@ -1882,79 +2463,26 @@ fn draw_notification_card(
                 }
                 ui.label(
                     RichText::new(short_time(item.timestamp_ms))
-                        .size(11.0)
-                        .color(MUTED),
+                        .font(mono_font(10.0))
+                        .color(col_faint()),
                 );
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(4.0);
 
-        // ---- application: icon, name, full exe path
-        ui.horizontal(|ui| {
-            draw_exe_icon(ui, icons, &item.process, 40.0);
-            ui.add_space(1.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                let app_name = if item.process.trim().is_empty() {
-                    "Системный запрос".to_string()
-                } else {
-                    proc_short(&item.process)
-                };
-                ui.label(RichText::new(app_name).size(15.5).strong().color(TEXT));
-                let sub = if item.process.trim().is_empty() {
-                    format!("Процесс не определён · PID {}", item.pid)
-                } else {
-                    format!("{}  ·  PID {}", item.process, item.pid)
-                };
-                let w = ui.available_width().max(90.0);
-                ui.add_sized(
-                    [w, 16.0],
-                    egui::Label::new(RichText::new(&sub).size(11.0).color(MUTED)).truncate(),
-                );
-            });
-        });
-        ui.add_space(7.0);
-
-        // ---- title block
-        ui.horizontal(|ui| {
-            badge(
-                ui,
-                if ask {
-                    "ТРЕБУЕТСЯ РЕШЕНИЕ"
-                } else {
-                    "ДОСТУП ЗАБЛОКИРОВАН"
-                },
-                badge_fg,
-                badge_bg,
-            );
-            let meta = if item.entries.len() > 1 {
-                format!(
-                    "объектов: {} · повторов: {}",
-                    item.entries.len(),
-                    item.count
-                )
-            } else if item.count > 1 {
-                format!("повторов: {}", item.count)
-            } else {
-                String::new()
-            };
-            if !meta.is_empty() {
-                ui.label(RichText::new(meta).size(10.5).color(MUTED));
-            }
-        });
-        ui.add_space(2.0);
+        // ---- title block: display verdict + one-line reason
         let title = if ask {
             "Запрос доступа"
         } else {
             "Доступ запрещён"
         };
-        ui.label(RichText::new(title).size(20.5).strong().color(if ask {
-            Color32::from_rgb(253, 230, 138)
-        } else {
-            Color32::from_rgb(254, 202, 202)
-        }));
+        ui.label(
+            RichText::new(title)
+                .font(display_font(15.5))
+                .color(if ask { col_ink() } else { col_vermilion_deep() }),
+        );
         let subtitle = if ask {
-            "Приложение запрашивает доступ к защищённым объектам"
+            "Приложение запрашивает доступ к защищённым объектам. Отметьте объекты, которые можно открыть."
         } else {
             match item.reason {
                 FG_REASON_DENY_ALL => "Доступ к объекту запрещён всем приложениям",
@@ -1970,37 +2498,89 @@ fn draw_notification_card(
         };
         ui.add_sized(
             [ui.available_width(), 15.0],
-            egui::Label::new(RichText::new(subtitle).size(11.5).color(MUTED)).truncate(),
+            egui::Label::new(RichText::new(subtitle).size(11.5).color(col_text())).truncate(),
         );
-        ui.add_space(6.0);
+        ui.add_space(3.0);
+        let rl = item.rule_label();
+        let meta = if item.entries.len() > 1 {
+            format!(
+                " · объектов: {} · повторов: {}",
+                item.entries.len(),
+                item.count
+            )
+        } else if item.count > 1 {
+            format!(" · повторов: {}", item.count)
+        } else {
+            String::new()
+        };
+        ui.add_sized(
+            [ui.available_width(), 15.0],
+            egui::Label::new(
+                RichText::new(format!("{rl}{meta}"))
+                    .size(11.0)
+                    .color(col_muted()),
+            )
+            .truncate(),
+        );
+        ui.add_space(4.0);
 
-        // ---- protected objects with checkboxes
+        // ---- application: icon, name, PID and user
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            draw_exe_icon(ui, icons, &item.process, 26.0);
+            let who = if item.process.trim().is_empty() {
+                format!("Процесс не определён · PID {}", item.pid)
+            } else {
+                format!("{}  ·  PID {}", proc_short(&item.process), item.pid)
+            };
+            let w = ui.available_width().max(90.0);
+            ui.add_sized(
+                [w, 18.0],
+                egui::Label::new(
+                    RichText::new(who)
+                        .font(mono_font(10.5))
+                        .color(col_ink()),
+                )
+                .truncate(),
+            );
+        });
+        ui.add_space(5.0);
+
+        // ---- protected objects with checkboxes (hairline ledger list)
         let rows = notif_rows(item);
-        let panel_h = 36.0 + rows as f32 * NOTIF_ROW_H;
+        let panel_h = 32.0 + rows as f32 * NOTIF_ROW_H;
         Frame::NONE
-            .fill(CARD)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 8))
+            .fill(col_card())
+            .stroke(Stroke::new(1.0, col_border()))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(9, 6))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.set_min_height(panel_h - 16.0);
+                ui.set_min_height(panel_h - 12.0);
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                 let n_entries = item.entries.len();
                 let all_checked = item.entries.iter().all(|e| e.checked);
                 let none_checked = item.entries.iter().all(|e| !e.checked);
                 ui.horizontal(|ui| {
                     let head = if n_entries == 1 {
-                        "Объект (1)".to_string()
+                        "ОБЪЕКТ (1)".to_string()
                     } else {
-                        format!("Объекты ({n_entries})")
+                        format!("ОБЪЕКТЫ ({n_entries})")
                     };
-                    ui.label(RichText::new(head).size(10.5).color(MUTED));
+                    ui.label(
+                        RichText::new(head)
+                            .font(mono_font(9.0))
+                            .color(col_faint()),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let clear = ui.add_enabled(
                             interactive && !none_checked,
-                            egui::Label::new(RichText::new("Снять").size(10.5).color(ACCENT))
-                                .sense(Sense::click()),
+                            egui::Label::new(
+                                RichText::new("Снять")
+                                    .size(10.5)
+                                    .color(col_patina_deep()),
+                            )
+                            .sense(Sense::click()),
                         );
                         if clear
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2015,8 +2595,10 @@ fn draw_notification_card(
                         }
                         let all = ui.add_enabled(
                             interactive && !all_checked,
-                            egui::Label::new(RichText::new("Все").size(10.5).color(ACCENT))
-                                .sense(Sense::click()),
+                            egui::Label::new(
+                                RichText::new("Все").size(10.5).color(col_patina_deep()),
+                            )
+                            .sense(Sense::click()),
                         );
                         if all
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2031,7 +2613,7 @@ fn draw_notification_card(
                         }
                     });
                 });
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 ScrollArea::vertical()
                     .id_salt(("fg_notif_entries", item.uid))
                     .max_height(rows as f32 * NOTIF_ROW_H)
@@ -2040,7 +2622,7 @@ fn draw_notification_card(
                     .min_scrolled_height(0.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         let row_w = ui.available_width();
                         let n_rows = item.entries.len();
                         for idx in 0..n_rows {
@@ -2066,40 +2648,57 @@ fn draw_notification_card(
                             if interactive && resp.hovered() {
                                 ui.painter().rect_filled(
                                     row_rect,
-                                    CornerRadius::same(6),
-                                    Color32::from_rgb(35, 46, 66),
+                                    CornerRadius::ZERO,
+                                    col_hover(),
                                 );
                             }
-                            // checkbox
+                            // hairline between object rows
+                            if idx + 1 < n_rows {
+                                let y = row_rect.bottom().round() + 0.5;
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(row_rect.left(), y),
+                                        egui::pos2(row_rect.right(), y),
+                                    ],
+                                    Stroke::new(1.0, col_border()),
+                                );
+                            }
+                            // paper checkbox: gold when checked, recessed paper when not
                             let cb = egui::Rect::from_center_size(
-                                row_rect.left_center() + egui::vec2(10.0, 0.0),
-                                egui::vec2(15.0, 15.0),
+                                row_rect.left_center() + egui::vec2(8.0, 0.0),
+                                egui::vec2(13.0, 13.0),
                             );
                             if entry.checked {
-                                ui.painter().rect_filled(cb, CornerRadius::same(4), ACCENT);
+                                ui.painter().rect_filled(cb, CornerRadius::same(2), col_gold());
+                                ui.painter().rect_stroke(
+                                    cb,
+                                    CornerRadius::same(2),
+                                    Stroke::new(1.0, col_gold_deep()),
+                                    egui::StrokeKind::Inside,
+                                );
                                 ui.painter().text(
                                     cb.center(),
                                     egui::Align2::CENTER_CENTER,
                                     "✓",
-                                    FontId::proportional(10.5),
-                                    Color32::WHITE,
+                                    FontId::proportional(9.5),
+                                    col_on_gold(),
                                 );
                             } else {
                                 ui.painter().rect_filled(
                                     cb,
-                                    CornerRadius::same(4),
-                                    Color32::from_rgb(16, 22, 33),
+                                    CornerRadius::same(2),
+                                    col_input(),
                                 );
                                 ui.painter().rect_stroke(
                                     cb,
-                                    CornerRadius::same(4),
-                                    Stroke::new(1.0, Color32::from_rgb(96, 116, 146)),
+                                    CornerRadius::same(2),
+                                    Stroke::new(1.0, col_edge()),
                                     egui::StrokeKind::Inside,
                                 );
                             }
                             // operation + path + repeat counter
                             let content = egui::Rect::from_min_max(
-                                egui::pos2(row_rect.left() + 23.0, row_rect.top() + 3.0),
+                                egui::pos2(row_rect.left() + 21.0, row_rect.top() + 3.0),
                                 egui::pos2(row_rect.right() - 6.0, row_rect.bottom() - 3.0),
                             );
                             ui.scope_builder(
@@ -2112,11 +2711,11 @@ fn draw_notification_card(
                                     // the visible three paint over the card.
                                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                                     ui.add_sized(
-                                        [58.0, 16.0],
+                                        [52.0, 16.0],
                                         egui::Label::new(
                                             RichText::new(short_op_name(entry.operation))
-                                                .size(10.5)
-                                                .color(MUTED),
+                                                .size(10.0)
+                                                .color(col_faint()),
                                         )
                                         .truncate(),
                                     );
@@ -2126,9 +2725,12 @@ fn draw_notification_card(
                                         [path_w, 18.0],
                                         egui::Label::new(
                                             RichText::new(&entry.path)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(TEXT),
+                                                .font(mono_font(11.0))
+                                                .color(if entry.checked {
+                                                    col_ink()
+                                                } else {
+                                                    col_muted()
+                                                }),
                                         )
                                         .truncate(),
                                     );
@@ -2137,8 +2739,8 @@ fn draw_notification_card(
                                             [cnt_w, 16.0],
                                             egui::Label::new(
                                                 RichText::new(format!("×{}", entry.count))
-                                                    .size(10.5)
-                                                    .color(MUTED),
+                                                    .font(mono_font(10.0))
+                                                    .color(col_muted()),
                                             )
                                             .truncate(),
                                         );
@@ -2148,15 +2750,7 @@ fn draw_notification_card(
                         }
                     });
             });
-        ui.add_space(6.0);
-
-        // ---- rule
-        let rl = item.rule_label();
-        ui.add_sized(
-            [ui.available_width(), 15.0],
-            egui::Label::new(RichText::new(&rl).size(11.0).color(MUTED)).truncate(),
-        );
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
         // ---- actions: allow checked objects, keep blocked, blacklist
         let (allow_ok, deny_ok, _, _) =
@@ -2170,7 +2764,7 @@ fn draw_notification_card(
             && !can_manage
             && connected
             && !item.process.trim().is_empty()
-            && matches!(item.rule_mode, Some(m) if m != FG_MODE_DENY_ALL);
+            && item.rule_mode.is_some();
         let shield_tex = if admin_allow {
             shield_texture(icons, ui.ctx())
         } else {
@@ -2179,10 +2773,10 @@ fn draw_notification_card(
         let n_entries = item.entries.len();
         let n_checked = item.checked_count();
         ui.scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(8.0, 5.0);
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let allow_label = if n_entries > 1 {
                     format!("Разрешить ({n_checked}/{n_entries})")
                 } else {
@@ -2222,7 +2816,7 @@ fn draw_notification_card(
             // visible; queued cards are not drawn and keep their full time.
             let left = item.remaining_secs as u64;
             let base = if can_manage {
-                format!("Закроется автоматически через {left} с")
+                format!("Закроется через {left} с")
             } else {
                 format!("Закроется через {left} с · разрешить доступ может администратор")
             };
@@ -2232,8 +2826,8 @@ fn draw_notification_card(
             [ui.available_width(), 14.0],
             egui::Label::new(
                 RichText::new(hint)
-                    .size(10.5)
-                    .color(Color32::from_rgb(110, 124, 146)),
+                    .font(mono_font(9.5))
+                    .color(col_faint()),
             )
             .truncate(),
         );
@@ -2274,7 +2868,7 @@ struct FileGuardApp {
     next_op: u64,
     op_success: HashMap<u64, String>,
     action_msg: Option<(bool, String, Instant)>,
-    add_chooser: bool,
+    /// Rule editor / quick wizard state (separate non-elevated windows).
     editor: Option<RuleEditor>,
     delete_confirm: Option<Rule>,
     /// Which window this process hosts (main, settings or rule editor).
@@ -2309,7 +2903,12 @@ struct FileGuardApp {
     rules_search: String,
     audit_search: String,
     settings_retention: i64,
+    settings_protection: bool,
     last_settings: Option<(bool, i64)>,
+    /// Last Windows app-mode value observed: `true` while the dark palette is
+    /// active. Polled from the registry so the window re-themes on the fly
+    /// when Windows switches between light and dark mode.
+    dark_theme: bool,
 }
 
 impl FileGuardApp {
@@ -2318,6 +2917,8 @@ impl FileGuardApp {
         window_mode: WindowMode,
         rule_launch: Option<RuleEditorLaunch>,
     ) -> Self {
+        let dark_theme = theme::prefers_dark();
+        theme::set_dark(dark_theme);
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
         let (tx, rx) = ipc::spawn_worker(cc.egui_ctx.clone());
@@ -2339,15 +2940,31 @@ impl FileGuardApp {
         } else {
             None
         };
-        // A `--new` rule can be composed immediately; `--edit <ID>` waits for
-        // the first connected snapshot to resolve the rule by id.
+        // A `--new` rule opens the editor immediately (without any extra
+        // picker screen); `--edit <ID>` waits for the first connected snapshot
+        // to resolve the rule by id. The quick wizard stores its own state in
+        // `editor` too and starts at the "Объект" step.
         let (editor, rule_edit_id) = if window_mode == WindowMode::RuleEditor {
             match rule_launch.unwrap_or(RuleEditorLaunch::New { path: None }) {
                 RuleEditorLaunch::New { path } => {
-                    (Some(new_rule_editor(EditorKind::New, path)), None)
+                    let path_was_none = path.is_none();
+                    let mut ed = new_rule_editor(EditorKind::New, path);
+                    if path_was_none {
+                        // Nothing to protect yet: start where the objects are added.
+                        ed.tab = EditorTab::Objects;
+                    }
+                    (Some(ed), None)
                 }
                 RuleEditorLaunch::Edit(id) => (None, Some(id)),
             }
+        } else if window_mode == WindowMode::RuleWizard {
+            let path = match rule_launch {
+                Some(RuleEditorLaunch::New { path }) => path,
+                _ => None,
+            };
+            let mut ed = new_rule_editor(EditorKind::New, path);
+            ed.wizard_step = WizardStep::Target;
+            (Some(ed), None)
         } else {
             (None, None)
         };
@@ -2376,7 +2993,6 @@ impl FileGuardApp {
             next_op: 1,
             op_success: HashMap::new(),
             action_msg: None,
-            add_chooser: false,
             editor,
             delete_confirm: None,
             window_mode,
@@ -2401,7 +3017,23 @@ impl FileGuardApp {
             rules_search: String::new(),
             audit_search: String::new(),
             settings_retention: 30,
+            settings_protection: true,
             last_settings: None,
+            dark_theme,
+        }
+    }
+
+    /// Re-reads the Windows app-mode setting and re-applies the egui style
+    /// when it changed. Cheap enough to call on every logic pass (a single
+    /// registry read), and it makes the GUI follow Windows light/dark mode
+    /// live, without a restart.
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let dark = theme::prefers_dark();
+        if dark != self.dark_theme {
+            self.dark_theme = dark;
+            theme::set_dark(dark);
+            setup_style(ctx);
+            ctx.request_repaint();
         }
     }
 
@@ -2544,15 +3176,15 @@ impl FileGuardApp {
             .exact_size(TITLEBAR_H)
             .resizable(false)
             .show_separator_line(false)
-            .frame(Frame::NONE.fill(TITLEBAR_BG))
+            .frame(Frame::NONE.fill(col_titlebar_bg()))
             .show(root, |ui| {
                 let full = ui.max_rect();
                 let painter = ui.painter().clone();
-                painter.rect_filled(full, CornerRadius::ZERO, TITLEBAR_BG);
+                painter.rect_filled(full, CornerRadius::ZERO, col_titlebar_bg());
                 painter.hline(
                     full.x_range(),
                     full.bottom() - 0.5,
-                    Stroke::new(1.0, TITLEBAR_LINE),
+                    Stroke::new(1.0, col_titlebar_line()),
                 );
 
                 // Left: emblem (20 px) + "FileGuard" + muted subtitle.
@@ -2561,24 +3193,21 @@ impl FileGuardApp {
                     egui::vec2(20.0, 20.0),
                 );
                 draw_logo_at(&painter, logo);
-                let name_galley = painter.layout_no_wrap(
-                    "FileGuard".to_owned(),
-                    FontId::proportional(13.5),
-                    Color32::from_rgb(235, 240, 248),
-                );
+                let name_galley =
+                    painter.layout_no_wrap("FileGuard".to_owned(), display_font(13.5), col_ink());
                 let name_pos = egui::pos2(logo.right() + 8.0, full.center().y);
                 let name_w = name_galley.size().x;
                 painter.galley(
                     egui::pos2(name_pos.x, name_pos.y - name_galley.size().y / 2.0),
                     name_galley,
-                    Color32::from_rgb(235, 240, 248),
+                    col_ink(),
                 );
                 painter.text(
                     egui::pos2(name_pos.x + name_w + 9.0, full.center().y),
                     Align2::LEFT_CENTER,
-                    "защита файлов",
-                    FontId::proportional(11.0),
-                    MUTED,
+                    "ЗАЩИТА ФАЙЛОВ",
+                    mono_font(9.0),
+                    col_faint(),
                 );
 
                 // Right: caption buttons flush with the window corner.
@@ -2642,11 +3271,12 @@ impl FileGuardApp {
         self.action_msg = Some((ok, text.into(), Instant::now()));
     }
 
-    /// Opens the separate settings window with administrator rights (UAC
-    /// prompt). The settings process is started with `--settings` and does
-    /// not embed into the main window.
+    /// Opens the separate settings window as a plain process: no UAC prompt
+    /// here. Elevation is requested only when the user saves a change in that
+    /// window. The settings process is started with `--settings` and does not
+    /// embed into the main window.
     fn open_settings_window(&mut self) {
-        if let Err(e) = launch_settings_elevated() {
+        if let Err(e) = launch_settings_plain() {
             self.note(false, e);
         }
     }
@@ -2656,6 +3286,7 @@ impl FileGuardApp {
         let cur = (s.settings.protection_enabled, s.settings.retention_days);
         if self.last_settings != Some(cur) {
             self.settings_retention = s.settings.retention_days;
+            self.settings_protection = s.settings.protection_enabled;
             self.last_settings = Some(cur);
         }
 
@@ -2673,10 +3304,13 @@ impl FileGuardApp {
                 if ed.pending_op == Some(r.op) {
                     ed.pending_op = None;
                     if r.ok {
-                        if self.window_mode == WindowMode::RuleEditor {
-                            // Saved from the separate rule-editor window: keep
-                            // the editor until `ui` closes the OS window so no
-                            // blank window lingers between the two passes.
+                        if matches!(
+                            self.window_mode,
+                            WindowMode::RuleEditor | WindowMode::RuleWizard
+                        ) {
+                            // Saved from the separate rule-editor/wizard window:
+                            // keep the editor until `ui` closes the OS window so
+                            // no blank window lingers between the two passes.
                             self.close_window = true;
                         } else {
                             close_editor = true;
@@ -3078,22 +3712,31 @@ impl FileGuardApp {
 
     /// Opens a new rule in the separate elevated rule-editor window (UAC).
     /// `initial` optionally prefills one protected path and its kind.
+    /// Opens a new rule in the separate rule-editor window WITHOUT elevation.
+    /// The rule is prepared locally; UAC is requested only on «Создать правило».
     fn open_editor_new(&mut self, initial: Option<(String, String)>) {
         let launch = RuleEditorLaunch::New { path: initial };
-        if let Err(e) = launch_rule_editor_elevated(&launch) {
+        if let Err(e) = launch_rule_editor_plain(&launch) {
             self.note(false, e);
         }
     }
 
-    /// Opens an existing rule in the separate elevated rule-editor window
-    /// (UAC). Returns `true` when the elevated process was started.
+    /// Opens an existing rule in the separate rule-editor window WITHOUT
+    /// elevation. Returns `true` when the process was started.
     fn open_editor_for_rule(&mut self, id: u32) -> bool {
-        match launch_rule_editor_elevated(&RuleEditorLaunch::Edit(id)) {
+        match launch_rule_editor_plain(&RuleEditorLaunch::Edit(id)) {
             Ok(()) => true,
             Err(e) => {
                 self.note(false, e);
                 false
             }
+        }
+    }
+
+    /// Opens the quick step-by-step rule wizard WITHOUT elevation.
+    fn open_rule_wizard(&mut self) {
+        if let Err(e) = launch_rule_wizard_plain() {
+            self.note(false, e);
         }
     }
 
@@ -3104,128 +3747,137 @@ impl FileGuardApp {
     fn top_bar(&mut self, root: &mut Ui) {
         let snap = self.snap.clone();
         let shield = shield_texture(&mut self.exe_icons, root.ctx());
+        // Slim paper strip under the title bar: status tags on the left, the
+        // two window-level actions and the refresh stamp on the right.
         let panel = egui::Panel::top("fg_top")
             .resizable(false)
             .show_separator_line(false)
             .frame(
                 Frame::NONE
-                    .fill(PANEL)
-                    .inner_margin(Margin { left: 18, right: 18, top: 10, bottom: 10 }),
+                    .fill(col_panel())
+                    .inner_margin(Margin { left: 20, right: 20, top: 7, bottom: 7 }),
             )
             .show(root, |ui| {
-                // ---- row 1: brand (large emblem + name) ... actions
                 ui.horizontal(|ui| {
-                    draw_logo(ui, 54.0);
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.add_space(5.0);
-                        ui.label(RichText::new("FileGuard").size(20.0).strong().color(TEXT));
-                        ui.label(RichText::new("Защита файлов и контроль доступа").size(11.5).color(MUTED));
-                    });
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                    ui.set_min_height(26.0);
+                    let connected = snap.connected;
+                    if connected {
+                        badge_dot(
+                            ui,
+                            "Служба на связи",
+                            col_patina_deep(),
+                            col_patina_pale(),
+                            col_patina(),
+                        );
+                    } else {
+                        badge_dot(
+                            ui,
+                            "Нет связи со службой",
+                            col_vermilion_deep(),
+                            col_vermilion_pale(),
+                            col_vermilion(),
+                        );
+                    }
+                    if connected {
+                        if snap.overview.protection_enabled {
+                            badge(ui, "Защита включена", col_patina_deep(), col_patina_pale());
+                        } else {
+                            badge(ui, "Защита отключена", col_vermilion_deep(), col_vermilion_pale());
+                        }
+                        if snap.overview.driver.connected {
+                            badge(ui, "Драйвер активен", col_ink(), col_neutral_bg());
+                        } else {
+                            badge(ui, "Драйвер не подключён", col_vermilion_deep(), col_vermilion_pale());
+                        }
+                        if !snap.info.can_manage {
+                            badge(ui, "Только просмотр", col_amber(), col_amber_pale());
+                        }
+                    }
+                    let pending_n = snap.overview.pending.len();
+                    if pending_n > 0 {
+                        badge_dot(
+                            ui,
+                            &format!("Запросов: {pending_n}"),
+                            col_on_gold(),
+                            col_gold(),
+                            col_on_gold(),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
-                            .add(shielded_button("+ Добавить защиту", shield.as_ref(), true))
+                            .add(accent_button("+ Добавить защиту"))
                             .on_hover_text(
-                                "Открыть отдельное окно правила защиты от имени администратора (потребуется подтверждение UAC)",
+                                "Открыть окно нового правила защиты — без повышения прав; UAC потребуется только при сохранении",
                             )
                             .clicked()
                         {
-                            self.add_chooser = true;
+                            self.open_editor_new(None);
+                        }
+                        if ui
+                            .add(ghost_button("Быстрое правило"))
+                            .on_hover_text(
+                                "Пошаговый мастер: объект → уровень доступа → приложения → итог. Открывается без повышения прав; UAC — только при создании правила",
+                            )
+                            .clicked()
+                        {
+                            self.open_rule_wizard();
                         }
                         if ui
                             .add(shielded_button("Настройки", shield.as_ref(), false))
                             .on_hover_text(
-                                "Открыть отдельное окно настроек от имени администратора (потребуется подтверждение UAC)",
+                                "Открыть окно настроек; повышение прав потребуется только при сохранении изменений",
                             )
                             .clicked()
                         {
                             self.open_settings_window();
                         }
                         if let Some(t) = &snap.updated {
-                            ui.add_space(2.0);
-                            ui.label(RichText::new(format!("Обновлено {t}")).size(11.5).color(MUTED));
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Обновлено {t}"))
+                                    .font(mono_font(9.5))
+                                    .color(col_faint()),
+                            );
                         }
                     });
-                });
-                ui.add_space(8.0);
-
-                // ---- row 2: status indicators. They wrap on narrow windows
-                // instead of colliding with the brand or the action button.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                    let connected = snap.connected;
-                    if connected {
-                        badge_dot(
-                            ui,
-                            "Служба на связи",
-                            Color32::from_rgb(167, 243, 208),
-                            Color32::from_rgb(16, 60, 50),
-                            GREEN,
-                        );
-                    } else {
-                        badge_dot(
-                            ui,
-                            "Нет связи со службой",
-                            Color32::from_rgb(254, 202, 202),
-                            Color32::from_rgb(74, 28, 34),
-                            RED,
-                        );
-                    }
-                    if connected {
-                        if snap.overview.protection_enabled {
-                            badge(ui, "ЗАЩИТА ВКЛЮЧЕНА", GREEN, GREEN_DARK);
-                        } else {
-                            badge(ui, "ЗАЩИТА ОТКЛЮЧЕНА", RED, RED_DARK);
-                        }
-                        if snap.overview.driver.connected {
-                            badge(ui, "ДРАЙВЕР АКТИВЕН", Color32::from_rgb(190, 225, 255), ACCENT_DARK);
-                        } else {
-                            badge(ui, "ДРАЙВЕР НЕ ПОДКЛЮЧЁН", RED, RED_DARK);
-                        }
-                    }
-                    if connected && !snap.info.can_manage {
-                        badge(ui, "ТОЛЬКО ПРОСМОТР", AMBER, AMBER_DARK);
-                    }
-                    let pending_n = snap.overview.pending.len();
-                    if pending_n > 0 {
-                        badge(ui, &format!("ЗАПРОСОВ: {pending_n}"), AMBER, AMBER_DARK);
-                    }
                 });
             });
         root.painter().hline(
             panel.response.rect.x_range(),
             panel.response.rect.bottom() - 0.5,
-            Stroke::new(1.0, TITLEBAR_LINE),
+            Stroke::new(1.0, col_border()),
         );
     }
 
     fn side_bar(&mut self, root: &mut Ui) {
         let snap = self.snap.clone();
-        egui::Panel::left("fg_nav")
+        let pending_n = snap.overview.pending.len();
+        let panel = egui::Panel::left("fg_nav")
             .resizable(false)
-            .exact_size(226.0)
+            .exact_size(214.0)
             .frame(
                 Frame::NONE
-                    .fill(PANEL)
-                    .inner_margin(Margin::symmetric(12, 14)),
+                    .fill(col_deep())
+                    .inner_margin(Margin { left: 8, right: 8, top: 10, bottom: 0 }),
             )
             .show(root, |ui| {
-                ui.add_space(2.0);
+                let full = ui.max_rect();
                 // Reserve a fixed strip for the footer so the navigation list
                 // never overlaps it on short windows; the list scrolls if needed.
-                let nav_h = (ui.available_height() - 82.0).max(120.0);
+                let nav_h = (ui.available_height() - 86.0).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("fg_nav_scroll")
                     .max_height(nav_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         for page in Page::ALL {
                             let selected = self.page == page;
                             let id = egui::Id::unique(("fg_nav_item", page.title()));
                             let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 44.0),
+                                egui::vec2(ui.available_width(), 46.0),
                                 Sense::click(),
                             );
                             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -3239,104 +3891,136 @@ impl FileGuardApp {
                                 selected,
                                 0.18,
                             );
-                            let pressed = resp.is_pointer_button_down_on();
                             let painter = ui.painter();
                             if hover_t > 0.001 {
                                 painter.rect_filled(
                                     rect,
-                                    CornerRadius::same(8),
-                                    fade_color(Color32::from_rgb(34, 47, 69), hover_t),
+                                    CornerRadius::same(4),
+                                    fade_color(col_card(), hover_t * 0.6),
                                 );
                             }
                             if sel_t > 0.001 {
-                                if pressed {
-                                    painter.rect_filled(
-                                        rect,
-                                        CornerRadius::same(8),
-                                        fade_color(Color32::from_rgb(24, 46, 84), sel_t),
-                                    );
-                                }
+                                // Active entry: a raised paper slip with a gold
+                                // index bar on the left edge.
                                 painter.rect_filled(
                                     rect,
-                                    CornerRadius::same(8),
-                                    fade_color(ACCENT_DARK, sel_t),
+                                    CornerRadius::same(4),
+                                    fade_color(col_card(), sel_t),
                                 );
                                 painter.rect_stroke(
                                     rect,
-                                    CornerRadius::same(8),
-                                    Stroke::new(1.0, fade_color(ACCENT, sel_t)),
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, fade_color(col_border_strong(), sel_t)),
                                     StrokeKind::Inside,
                                 );
-                                // Active-page indicator bar on the left edge.
                                 let bar = Rect::from_min_max(
-                                    egui::pos2(rect.left() + 1.0, rect.top() + 10.0),
-                                    egui::pos2(rect.left() + 4.0, rect.bottom() - 10.0),
+                                    egui::pos2(rect.left(), rect.top() + 8.0),
+                                    egui::pos2(rect.left() + 3.0, rect.bottom() - 8.0),
                                 );
                                 painter.rect_filled(
                                     bar,
-                                    CornerRadius::same(2),
-                                    fade_color(ACCENT, sel_t),
+                                    CornerRadius { nw: 0, sw: 0, ne: 2, se: 2 },
+                                    fade_color(col_gold(), sel_t),
                                 );
                             }
-                            let title_col = mix_color(TEXT, Color32::WHITE, sel_t);
-                            let hint_col =
-                                mix_color(MUTED, Color32::from_rgb(190, 212, 250), sel_t);
-                            let tx = rect.left() + 14.0;
+                            let no_col = if selected { col_gold_deep() } else { col_faint() };
+                            let title_col = if selected { col_ink() } else { col_text() };
                             painter.text(
-                                egui::pos2(tx, rect.top() + 5.0),
+                                egui::pos2(rect.left() + 8.0, rect.top() + 9.0),
+                                Align2::LEFT_TOP,
+                                page_number_for_title(page.title()),
+                                mono_font(10.0),
+                                no_col,
+                            );
+                            let text_x = rect.left() + 8.0 + 22.0 + 6.0;
+                            painter.text(
+                                egui::pos2(text_x, rect.top() + 7.0),
                                 Align2::LEFT_TOP,
                                 page.title(),
-                                FontId::proportional(14.0),
+                                FontId::proportional(13.0),
                                 title_col,
                             );
                             painter.text(
-                                egui::pos2(tx, rect.top() + 23.0),
+                                egui::pos2(text_x, rect.top() + 25.0),
                                 Align2::LEFT_TOP,
                                 page.hint(),
                                 FontId::proportional(10.5),
-                                hint_col,
+                                col_faint(),
                             );
+                            // Gold LED on "Мониторинг" while access requests
+                            // are waiting for a decision.
+                            if page == Page::Monitoring && pending_n > 0 {
+                                painter.circle_filled(
+                                    egui::pos2(rect.right() - 12.0, rect.top() + 13.0),
+                                    3.0,
+                                    col_gold(),
+                                );
+                            }
                             if resp.clicked() {
                                 self.page = page;
                             }
-                            ui.add_space(2.0);
+                            ui.add_space(1.0);
                         }
                     });
 
+                let ver = if snap.info.version.is_empty() {
+                    env!("CARGO_PKG_VERSION").to_string()
+                } else {
+                    snap.info.version.clone()
+                };
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("Хранилище защищено").size(11.5).color(GREEN));
-                    ui.label(
-                        RichText::new("(SYSTEM, Администраторы)")
-                            .size(10.5)
-                            .color(MUTED),
-                    );
-                    ui.add_space(8.0);
-                    let ver = if snap.info.version.is_empty() {
-                        env!("CARGO_PKG_VERSION").to_string()
-                    } else {
-                        snap.info.version.clone()
-                    };
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        status_dot(ui, col_patina_bright());
+                        ui.label(
+                            RichText::new("Хранилище защищено")
+                                .size(11.0)
+                                .color(col_muted()),
+                        );
+                        ui.label(
+                            RichText::new("(SYSTEM, Администраторы)")
+                                .font(mono_font(9.5))
+                                .color(col_faint()),
+                        );
+                    });
+                    ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!("FileGuard {ver}"))
-                            .size(11.5)
-                            .color(MUTED),
+                            .font(mono_font(10.5))
+                            .color(col_muted()),
+                    );
+                    ui.add_space(10.0);
+                    ui.painter().hline(
+                        full.left()..=full.right(),
+                        ui.cursor().top().round() - 0.5,
+                        Stroke::new(1.0, col_border()),
                     );
                 });
             });
+        // Right hairline separating the ledger index from the page.
+        root.painter().vline(
+            panel.response.rect.right() - 0.5,
+            panel.response.rect.y_range(),
+            Stroke::new(1.0, col_border()),
+        );
     }
 
     fn central(&mut self, root: &mut Ui) {
         let snap = self.snap.clone();
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(18)))
+            .frame(
+                Frame::NONE
+                    .fill(col_bg())
+                    .inner_margin(Margin { left: 24, right: 24, top: 14, bottom: 14 }),
+            )
             .show(root, |ui| {
                 if snap.connected && !snap.info.can_manage {
                     self.banner(
                         ui,
                         "Клиент FileGuard работает в режиме просмотра: изменение правил, настроек и защита доступны только администратору. Доступны просмотр журнала и ответы на запросы «Спрашивать пользователя».",
-                        AMBER_DARK,
-                        Color32::from_rgb(253, 230, 138),
+                        col_amber_pale(),
+                        col_amber(),
                     );
                 }
                 if !snap.connected {
@@ -3346,19 +4030,19 @@ impl FileGuardApp {
                             "Нет связи со службой FileGuard. Проверьте, что служба запущена и драйвер FileGuardFilter загружен. {}",
                             snap.error.clone().unwrap_or_default()
                         ),
-                        RED_DARK,
-                        RED,
+                        col_vermilion_pale(),
+                        col_vermilion(),
                     );
                 } else if let Some(err) = snap.error.as_ref().filter(|e| !e.is_empty()) {
-                    self.banner(ui, &format!("Часть данных не обновлена: {err}"), AMBER_DARK, AMBER);
+                    self.banner(ui, &format!("Часть данных не обновлена: {err}"), col_amber_pale(), col_amber());
                 }
                 if let Some((ok, text, at)) = self.action_msg.clone() {
                     if at.elapsed() < Duration::from_secs(6) {
                         self.banner(
                             ui,
                             &text,
-                            if ok { GREEN_DARK } else { RED_DARK },
-                            if ok { GREEN } else { RED },
+                            if ok { col_patina_pale() } else { col_vermilion_pale() },
+                            if ok { col_patina() } else { col_vermilion() },
                         );
                     } else {
                         self.action_msg = None;
@@ -3384,8 +4068,24 @@ impl FileGuardApp {
 
     fn settings_root(&mut self, root: &mut Ui) {
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(18)))
+            .frame(
+                Frame::NONE
+                    .fill(col_bg())
+                    .inner_margin(Margin { left: 24, right: 24, top: 14, bottom: 14 }),
+            )
             .show(root, |ui| {
+                if let Some((ok, text, at)) = self.action_msg.clone() {
+                    if at.elapsed() < Duration::from_secs(8) {
+                        self.banner(
+                            ui,
+                            &text,
+                            if ok { col_patina_pale() } else { col_vermilion_pale() },
+                            if ok { col_patina() } else { col_vermilion() },
+                        );
+                    } else {
+                        self.action_msg = None;
+                    }
+                }
                 ScrollArea::vertical()
                     .id_salt("fg_settings_scroll")
                     .auto_shrink([false, false])
@@ -3397,14 +4097,26 @@ impl FileGuardApp {
             });
     }
 
+    /// Paper notice strip: tinted fill (`bg`), hairline in the accent colour
+    /// (`fg`), a 6 px signal dot and ink text. Used for service errors,
+    /// read-only mode and confirmations.
     fn banner(&mut self, ui: &mut Ui, text: &str, bg: Color32, fg: Color32) {
         Frame::NONE
             .fill(bg)
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 8))
+            .stroke(Stroke::new(1.0, fade_color(fg, 0.45)))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new(text).size(12.5).color(fg));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 9.0;
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 16.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.0, fg);
+                    ui.add(
+                        egui::Label::new(RichText::new(text).size(12.0).color(col_ink())).wrap(),
+                    );
+                });
             });
         ui.add_space(8.0);
     }
@@ -3433,50 +4145,39 @@ impl FileGuardApp {
                 "Правил защиты",
                 &format!("{} / {}", ov.enabled_rules, ov.total_rules),
                 "включено / всего",
-                ACCENT,
+                col_gold(),
             );
             stat_card(
                 &mut cols[1],
                 "Защищённых объектов",
                 &ov.protected_paths.to_string(),
                 "файлов, папок и дисков",
-                CYAN,
+                col_patina(),
             );
             stat_card(
                 &mut cols[2],
                 "Заблокировано",
                 &fmt_num(ov.events_blocked),
                 "событий в журнале",
-                RED,
+                col_vermilion(),
             );
             stat_card(
                 &mut cols[3],
                 "Разрешено",
                 &fmt_num(ov.events_allowed),
                 "событий в журнале",
-                GREEN,
+                col_patina(),
             );
         });
         ui.add_space(12.0);
 
-        // ---- driver card
-        card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                card_title(ui, "Драйвер FileGuardFilter");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ov.driver.connected {
-                        badge(ui, "ПОДКЛЮЧЁН", GREEN, GREEN_DARK);
-                    } else {
-                        badge(ui, "НЕТ СВЯЗИ", RED, RED_DARK);
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            egui::Grid::new("ov_driver_grid")
+        // ---- driver spec sheet: two columns of key/value rows under a rule
+        section_header(ui, "Драйвер FileGuardFilter");
+        ui.columns(2, |cols| {
+            egui::Grid::new("ov_driver_grid_l")
                 .num_columns(2)
                 .spacing([18.0, 6.0])
-                .show(ui, |ui| {
+                .show(&mut cols[0], |ui| {
                     kv_row(ui, "ABI протокола", &ov.driver.abi_version.to_string());
                     kv_row(ui, "Правил в драйвере", &ov.driver.rule_count.to_string());
                     kv_row(ui, "Записей процессов", &ov.driver.proc_count.to_string());
@@ -3485,6 +4186,11 @@ impl FileGuardApp {
                         "Событий в кольцевом буфере",
                         &ov.driver.events_pending.to_string(),
                     );
+                });
+            egui::Grid::new("ov_driver_grid_r")
+                .num_columns(2)
+                .spacing([18.0, 6.0])
+                .show(&mut cols[1], |ui| {
                     kv_row(
                         ui,
                         "Потеряно событий (переполнение)",
@@ -3502,20 +4208,26 @@ impl FileGuardApp {
                     );
                 });
         });
-        ui.add_space(12.0);
 
-        card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                card_title(ui, "Последние события");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Весь журнал").clicked() {
-                        self.page = Page::Monitoring;
-                    }
-                });
-            });
-            draw_events_table(ui, &ov.recent);
-        });
+        // ---- recent events ledger
+        ui.add_space(8.0);
+        section_header(ui, "Последние события");
+        if ui
+            .add(
+                egui::Label::new(
+                    RichText::new("Весь журнал →")
+                        .size(11.5)
+                        .color(col_patina_deep()),
+                )
+                .sense(Sense::click()),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.page = Page::Monitoring;
+        }
+        ui.add_space(2.0);
+        draw_events_table(ui, &ov.recent);
     }
 
     // =======================================================================
@@ -3524,8 +4236,6 @@ impl FileGuardApp {
 
     fn page_files(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
-        let can_manage = snap.connected && snap.info.can_manage;
-        let shield = shield_texture(&mut self.exe_icons, ui.ctx());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 page_header(
@@ -3536,16 +4246,22 @@ impl FileGuardApp {
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if ui
-                    .add_enabled(
-                        can_manage,
-                        shielded_button("+ Добавить защиту", shield.as_ref(), true),
-                    )
+                    .add(accent_button("+ Добавить защиту"))
                     .on_hover_text(
-                        "Открыть отдельное окно правила защиты от имени администратора (потребуется подтверждение UAC)",
+                        "Открыть окно нового правила защиты — без повышения прав; UAC потребуется только при сохранении",
                     )
                     .clicked()
                 {
-                    self.add_chooser = true;
+                    self.open_editor_new(None);
+                }
+                if ui
+                    .add(ghost_button("Быстрое правило"))
+                    .on_hover_text(
+                        "Пошаговый мастер: объект → уровень доступа → приложения → итог",
+                    )
+                    .clicked()
+                {
+                    self.open_rule_wizard();
                 }
             });
         });
@@ -3564,21 +4280,21 @@ impl FileGuardApp {
             badge(
                 ui,
                 &format!("ФАЙЛЫ: {files}"),
-                CYAN,
-                Color32::from_rgb(14, 62, 86),
+                col_patina_deep(),
+                col_patina_pale(),
             );
-            badge(ui, &format!("ПАПКИ: {folders}"), AMBER, AMBER_DARK);
+            badge(ui, &format!("ПАПКИ: {folders}"), col_amber(), col_amber_pale());
             badge(
                 ui,
                 &format!("ДИСКИ: {disks}"),
-                VIOLET,
-                Color32::from_rgb(55, 42, 100),
+                col_ink(),
+                col_neutral_bg(),
             );
             badge(
                 ui,
                 &format!("ПРАВИЛ: {}", snap.rules.len()),
-                Color32::from_rgb(190, 212, 250),
-                ACCENT_DARK,
+                col_gold_deep(),
+                col_gold_pale(),
             );
         });
         ui.add_space(10.0);
@@ -3599,7 +4315,7 @@ impl FileGuardApp {
                 ui.horizontal(|ui| {
                     badge(ui, kind_name(kind), kfg, kbg);
                     let r = ui.add(
-                        egui::Label::new(RichText::new(path).size(15.0).strong().color(TEXT))
+                        egui::Label::new(RichText::new(path).size(15.0).strong().color(col_text()))
                             .truncate(),
                     );
                     let _ = r.on_hover_text(path);
@@ -3626,30 +4342,25 @@ impl FileGuardApp {
                     ui.label(
                         RichText::new(format!("Правило: {}", rule.name))
                             .size(12.5)
-                            .color(TEXT),
+                            .color(col_text()),
                     );
                     badge(ui, mode_name(rule.mode), mfg, mbg);
                     if rule.enabled {
-                        badge(ui, "ВКЛЮЧЕНО", GREEN, GREEN_DARK);
+                        badge(ui, "ВКЛЮЧЕНО", col_patina_deep(), col_patina_pale());
                     } else {
-                        badge(ui, "ОТКЛЮЧЕНО", MUTED, Color32::from_rgb(45, 55, 72));
+                        badge(ui, "ОТКЛЮЧЕНО", col_muted(), col_neutral_bg());
                     }
                     if rule.recursive {
-                        badge(
-                            ui,
-                            "РЕКУРСИВНО",
-                            Color32::from_rgb(190, 212, 250),
-                            ACCENT_DARK,
-                        );
+                        badge(ui, "РЕКУРСИВНО", col_ink(), col_neutral_bg());
                     } else {
-                        badge(ui, "БЕЗ ВЛОЖЕННОСТИ", MUTED, Color32::from_rgb(45, 55, 72));
+                        badge(ui, "БЕЗ ВЛОЖЕННОСТИ", col_muted(), col_neutral_bg());
                     }
                 });
                 ui.add_space(3.0);
                 ui.label(
                     RichText::new(format!("Операции: {}", access_mask_names(rule.access_mask)))
                         .size(12.0)
-                        .color(MUTED),
+                        .color(col_muted()),
                 );
                 if rule.mode != FG_MODE_DENY_ALL {
                     let procs = if rule.processes.is_empty() {
@@ -3660,14 +4371,14 @@ impl FileGuardApp {
                     ui.label(
                         RichText::new(format!("Процессы: {procs}"))
                             .size(12.0)
-                            .color(MUTED),
+                            .color(col_muted()),
                     );
                 }
                 if !rule.processes_deny.is_empty() {
                     ui.label(
                         RichText::new(format!("Чёрный список: {}", rule.processes_deny.join("; ")))
                             .size(12.0)
-                            .color(RED),
+                            .color(col_vermilion()),
                     );
                 }
             });
@@ -3682,7 +4393,6 @@ impl FileGuardApp {
 
     fn page_rules(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
-        let shield = shield_texture(&mut self.exe_icons, ui.ctx());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 page_header(
@@ -3693,22 +4403,28 @@ impl FileGuardApp {
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if ui
-                    .add_enabled(
-                        snap.connected && snap.info.can_manage,
-                        shielded_button("+ Добавить правило", shield.as_ref(), true),
-                    )
+                    .add(accent_button("+ Добавить правило"))
                     .on_hover_text(
-                        "Открыть отдельное окно правила защиты от имени администратора (потребуется подтверждение UAC)",
+                        "Открыть окно нового правила защиты — без повышения прав; UAC потребуется только при сохранении",
                     )
                     .clicked()
                 {
                     self.open_editor_new(None);
                 }
+                if ui
+                    .add(ghost_button("Быстрое правило"))
+                    .on_hover_text(
+                        "Пошаговый мастер: объект → уровень доступа → приложения → итог",
+                    )
+                    .clicked()
+                {
+                    self.open_rule_wizard();
+                }
             });
         });
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Поиск:").size(12.5).color(MUTED));
+            ui.label(RichText::new("Поиск:").size(12.5).color(col_muted()));
             ui.add(
                 egui::TextEdit::singleline(&mut self.rules_search)
                     .hint_text("название правила или путь")
@@ -3779,16 +4495,16 @@ impl FileGuardApp {
                             enabled,
                         });
                     }
-                    ui.label(RichText::new(&rule.name).size(16.0).strong().color(TEXT));
+                    ui.label(RichText::new(&rule.name).size(16.0).strong().color(col_text()));
                     badge(ui, mode_name(rule.mode), mfg, mbg);
                     if !rule.enabled {
-                        badge(ui, "ОТКЛЮЧЕНО", MUTED, Color32::from_rgb(45, 55, 72));
+                        badge(ui, "ОТКЛЮЧЕНО", col_muted(), col_neutral_bg());
                     }
                     badge(
                         ui,
                         &format!("ID {}", rule.id),
-                        MUTED,
-                        Color32::from_rgb(38, 48, 66),
+                        col_muted(),
+                        col_neutral_bg(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let can = snap.connected && snap.info.can_manage;
@@ -3805,7 +4521,7 @@ impl FileGuardApp {
                 ui.label(
                     RichText::new(mode_description(rule.mode))
                         .size(12.0)
-                        .color(MUTED),
+                        .color(col_muted()),
                 );
                 ui.add_space(6.0);
 
@@ -3813,35 +4529,35 @@ impl FileGuardApp {
                     .num_columns(2)
                     .spacing([14.0, 5.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Операции").size(12.5).color(MUTED));
+                        ui.label(RichText::new("Операции").size(12.5).color(col_muted()));
                         ui.horizontal_wrapped(|ui| {
                             for (bit, name) in ACCESS_ITEMS {
                                 let on = rule.access_mask & bit != 0;
                                 if on {
-                                    badge(ui, name, Color32::from_rgb(205, 225, 255), ACCENT_DARK);
+                                    badge(ui, name, col_gold_deep(), col_gold_pale());
                                 }
                             }
                             if rule.access_mask == 0 {
-                                ui.label(RichText::new("—").color(MUTED));
+                                ui.label(RichText::new("—").color(col_muted()));
                             }
                         });
                         ui.end_row();
 
-                        ui.label(RichText::new("Объекты").size(12.5).color(MUTED));
+                        ui.label(RichText::new("Объекты").size(12.5).color(col_muted()));
                         ui.horizontal_wrapped(|ui| {
                             for p in &rule.paths {
                                 let (kfg, kbg) = kind_color(&p.kind);
                                 badge(ui, kind_name(&p.kind), kfg, kbg);
-                                ui.label(RichText::new(&p.path).size(12.5).color(TEXT));
+                                ui.label(RichText::new(&p.path).size(12.5).color(col_text()));
                                 ui.add_space(6.0);
                             }
                         });
                         ui.end_row();
 
                         if rule.mode != FG_MODE_DENY_ALL {
-                            ui.label(RichText::new("Процессы").size(12.5).color(MUTED));
+                            ui.label(RichText::new("Процессы").size(12.5).color(col_muted()));
                             if rule.processes.is_empty() {
-                                ui.label(RichText::new("список не задан").size(12.5).color(MUTED));
+                                ui.label(RichText::new("список не задан").size(12.5).color(col_muted()));
                             } else {
                                 let (access, afg, abg) = process_access_right(rule.mode);
                                 ui.horizontal_wrapped(|ui| {
@@ -3854,7 +4570,7 @@ impl FileGuardApp {
                                                 &resolve_process_icon_path(p),
                                                 18.0,
                                             );
-                                            ui.label(RichText::new(p).size(12.5).color(TEXT));
+                                            ui.label(RichText::new(p).size(12.5).color(col_text()));
                                             badge(ui, access, afg, abg);
                                         });
                                         ui.add_space(6.0);
@@ -3865,7 +4581,7 @@ impl FileGuardApp {
                         }
 
                         if !rule.processes_deny.is_empty() {
-                            ui.label(RichText::new("Чёрный список").size(12.5).color(MUTED));
+                            ui.label(RichText::new("Чёрный список").size(12.5).color(col_muted()));
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                 for p in &rule.processes_deny {
@@ -3876,8 +4592,8 @@ impl FileGuardApp {
                                             &resolve_process_icon_path(p),
                                             18.0,
                                         );
-                                        ui.label(RichText::new(p).size(12.5).color(TEXT));
-                                        badge(ui, "Доступ запрещён", RED, RED_DARK);
+                                        ui.label(RichText::new(p).size(12.5).color(col_text()));
+                                        badge(ui, "Доступ запрещён", col_vermilion(), col_vermilion_pale());
                                     });
                                     ui.add_space(6.0);
                                 }
@@ -3895,7 +4611,7 @@ impl FileGuardApp {
                                     profile_procs.push(&ex.process);
                                 }
                             }
-                            ui.label(RichText::new("Профили доступа").size(12.5).color(MUTED));
+                            ui.label(RichText::new("Исключения доступа").size(12.5).color(col_muted()));
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                                 for proc_name in profile_procs {
@@ -3912,13 +4628,13 @@ impl FileGuardApp {
                                             &resolve_process_icon_path(proc_name),
                                             18.0,
                                         );
-                                        ui.label(RichText::new(proc_name).size(12.5).color(TEXT));
-                                        badge(ui, "Доступ разрешён", GREEN, GREEN_DARK);
+                                        ui.label(RichText::new(proc_name).size(12.5).color(col_text()));
+                                        badge(ui, "Доступ разрешён", col_patina(), col_patina_pale());
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(format!("→ {}", paths.join(", ")))
                                                     .size(12.0)
-                                                    .color(MUTED),
+                                                    .color(col_muted()),
                                             )
                                             .truncate(),
                                         );
@@ -3929,7 +4645,7 @@ impl FileGuardApp {
                             ui.end_row();
                         }
 
-                        ui.label(RichText::new("Область").size(12.5).color(MUTED));
+                        ui.label(RichText::new("Область").size(12.5).color(col_muted()));
                         ui.label(
                             RichText::new(if rule.recursive {
                                 "рекурсивно: сама папка и все вложенные объекты"
@@ -3937,7 +4653,7 @@ impl FileGuardApp {
                                 "без вложенности: только указанный объект"
                             })
                             .size(12.5)
-                            .color(TEXT),
+                            .color(col_text()),
                         );
                         ui.end_row();
                     });
@@ -3948,7 +4664,7 @@ impl FileGuardApp {
             ui.label(
                 RichText::new("Правила по запросу не найдены")
                     .size(13.0)
-                    .color(MUTED),
+                    .color(col_muted()),
             );
         }
     }
@@ -3973,28 +4689,28 @@ impl FileGuardApp {
         card(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Приложение:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Приложение:").size(12.5).color(col_muted()));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.ev_proc)
                         .hint_text("cmd.exe или часть пути")
                         .desired_width(160.0),
                 );
                 ui.add_space(6.0);
-                ui.label(RichText::new("Пользователь:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Пользователь:").size(12.5).color(col_muted()));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.ev_user)
                         .hint_text("user, SYSTEM")
                         .desired_width(130.0),
                 );
                 ui.add_space(6.0);
-                ui.label(RichText::new("Объект:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Объект:").size(12.5).color(col_muted()));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.ev_path)
                         .hint_text("часть пути")
                         .desired_width(180.0),
                 );
                 ui.add_space(6.0);
-                ui.label(RichText::new("Решение:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Решение:").size(12.5).color(col_muted()));
                 egui::ComboBox::from_id_salt("ev_decision")
                     .width(135.0)
                     .selected_text(match self.ev_decision {
@@ -4018,7 +4734,7 @@ impl FileGuardApp {
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Операция:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Операция:").size(12.5).color(col_muted()));
                 let op_text = |op: Option<u32>| match op {
                     None => "Все".to_string(),
                     Some(o) => operation_name(o).to_string(),
@@ -4039,7 +4755,7 @@ impl FileGuardApp {
                         }
                     });
                 ui.add_space(6.0);
-                ui.label(RichText::new("Правило:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Правило:").size(12.5).color(col_muted()));
                 let rule_text = |id: Option<u32>| match id {
                     None => "Все".to_string(),
                     Some(rid) => snap
@@ -4086,13 +4802,13 @@ impl FileGuardApp {
                     fmt_num(snap.events_total)
                 ))
                 .size(12.5)
-                .color(MUTED),
+                .color(col_muted()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new("Обновляется автоматически")
                         .size(11.5)
-                        .color(MUTED),
+                        .color(col_muted()),
                 );
             });
         });
@@ -4119,7 +4835,7 @@ impl FileGuardApp {
         card(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Период:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Период:").size(12.5).color(col_muted()));
                 let mut new_range = self.stats_range;
                 egui::ComboBox::from_id_salt("stats_range")
                     .width(160.0)
@@ -4134,7 +4850,7 @@ impl FileGuardApp {
                     self.stats_anchor_ms = chrono::Local::now().timestamp_millis();
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("Правило:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Правило:").size(12.5).color(col_muted()));
                 let rule_text = match self.stats_rule {
                     None => "Все".to_string(),
                     Some(rid) => snap
@@ -4158,7 +4874,7 @@ impl FileGuardApp {
                         }
                     });
                 ui.add_space(6.0);
-                ui.label(RichText::new("Решение:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Решение:").size(12.5).color(col_muted()));
                 egui::ComboBox::from_id_salt("stats_decision")
                     .width(135.0)
                     .selected_text(match self.stats_decision {
@@ -4180,7 +4896,7 @@ impl FileGuardApp {
                         );
                     });
                 ui.add_space(6.0);
-                ui.label(RichText::new("Операция:").size(12.5).color(MUTED));
+                ui.label(RichText::new("Операция:").size(12.5).color(col_muted()));
                 let op_text = match self.stats_op {
                     None => "Все".to_string(),
                     Some(o) => operation_name(o).to_string(),
@@ -4227,21 +4943,21 @@ impl FileGuardApp {
                 "Всего событий",
                 &fmt_num(st.total),
                 "по выбранному фильтру",
-                ACCENT,
+                col_gold(),
             );
             stat_card(
                 &mut cols[1],
                 "Разрешено",
                 &fmt_num(st.allowed),
                 &format!("доля: {}", pct(st.allowed)),
-                GREEN,
+                col_patina(),
             );
             stat_card(
                 &mut cols[2],
                 "Заблокировано",
                 &fmt_num(st.blocked),
                 &format!("доля: {}", pct(st.blocked)),
-                RED,
+                col_vermilion(),
             );
         });
         ui.add_space(12.0);
@@ -4253,11 +4969,11 @@ impl FileGuardApp {
                 card_title(ui, "По типам операций");
                 let max = st.by_operation.iter().map(|n| n.count).max().unwrap_or(0);
                 if st.by_operation.is_empty() {
-                    ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
+                    ui.label(RichText::new("Нет данных").size(12.5).color(col_muted()));
                 }
                 for n in &st.by_operation {
                     let code = n.name.parse::<u32>().unwrap_or(0);
-                    bar_row(ui, operation_name(code), n.count, max, ACCENT, "", "");
+                    bar_row(ui, operation_name(code), n.count, max, col_gold(), "", "");
                 }
             });
             card(&mut cols[1], |ui| {
@@ -4265,11 +4981,11 @@ impl FileGuardApp {
                 card_title(ui, "По причинам решения");
                 let max = st.by_reason.iter().map(|n| n.count).max().unwrap_or(0);
                 if st.by_reason.is_empty() {
-                    ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
+                    ui.label(RichText::new("Нет данных").size(12.5).color(col_muted()));
                 }
                 for n in &st.by_reason {
                     let code = n.name.parse::<u32>().unwrap_or(0);
-                    let color = if code == FG_REASON_NONE { GREEN } else { RED };
+                    let color = if code == FG_REASON_NONE { col_patina() } else { col_vermilion() };
                     bar_row(ui, reason_name(code), n.count, max, color, "", "");
                 }
             });
@@ -4283,10 +4999,10 @@ impl FileGuardApp {
                 card_title(ui, "По правилам защиты");
                 let max = st.by_rule.iter().map(|n| n.count).max().unwrap_or(0);
                 if st.by_rule.is_empty() {
-                    ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
+                    ui.label(RichText::new("Нет данных").size(12.5).color(col_muted()));
                 }
                 for n in &st.by_rule {
-                    bar_row(ui, &n.name, n.count, max, VIOLET, "", &n.name);
+                    bar_row(ui, &n.name, n.count, max, col_neutral(), "", &n.name);
                 }
             });
             card(&mut cols[1], |ui| {
@@ -4294,10 +5010,10 @@ impl FileGuardApp {
                 card_title(ui, "По приложениям");
                 let max = st.by_process.iter().map(|n| n.count).max().unwrap_or(0);
                 if st.by_process.is_empty() {
-                    ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
+                    ui.label(RichText::new("Нет данных").size(12.5).color(col_muted()));
                 }
                 for n in &st.by_process {
-                    bar_row(ui, &proc_short(&n.name), n.count, max, CYAN, "", &n.name);
+                    bar_row(ui, &proc_short(&n.name), n.count, max, col_patina(), "", &n.name);
                 }
             });
         });
@@ -4310,13 +5026,13 @@ impl FileGuardApp {
                 card_title(ui, "По пользователям");
                 let max = st.by_user.iter().map(|n| n.count).max().unwrap_or(0);
                 if st.by_user.is_empty() {
-                    ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
+                    ui.label(RichText::new("Нет данных").size(12.5).color(col_muted()));
                 }
                 for n in &st.by_user {
                     let color = if n.name == "(не определён)" {
-                        MUTED
+                        col_muted()
                     } else {
-                        GREEN
+                        col_patina()
                     };
                     bar_row(ui, &n.name, n.count, max, color, "", &n.name);
                 }
@@ -4326,10 +5042,10 @@ impl FileGuardApp {
                 card_title(ui, "По защищённым объектам (путям)");
                 let max = st.by_path.iter().map(|n| n.count).max().unwrap_or(0);
                 if st.by_path.is_empty() {
-                    ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
+                    ui.label(RichText::new("Нет данных").size(12.5).color(col_muted()));
                 }
                 for n in &st.by_path {
-                    bar_row(ui, &n.name, n.count, max, AMBER, "", &n.name);
+                    bar_row(ui, &n.name, n.count, max, col_amber(), "", &n.name);
                 }
             });
         });
@@ -4340,7 +5056,7 @@ impl FileGuardApp {
             ui.set_min_width(ui.available_width());
             card_title(ui, "По дням");
             if st.by_day.is_empty() {
-                ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
+                ui.label(RichText::new("Нет данных").size(12.5).color(col_muted()));
                 return;
             }
             let max_total = st
@@ -4358,17 +5074,17 @@ impl FileGuardApp {
                 .unwrap_or(1)
                 .max(1);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("день").size(11.5).color(MUTED));
+                ui.label(RichText::new("день").size(11.5).color(col_muted()));
                 ui.add_space(74.0);
-                badge(ui, "РАЗРЕШЕНО", GREEN, GREEN_DARK);
+                badge(ui, "РАЗРЕШЕНО", col_patina(), col_patina_pale());
                 ui.add_space(6.0);
-                badge(ui, "ЗАБЛОКИРОВАНО", RED, RED_DARK);
+                badge(ui, "ЗАБЛОКИРОВАНО", col_vermilion(), col_vermilion_pale());
             });
             for d in &st.by_day {
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         [84.0, 18.0],
-                        egui::Label::new(RichText::new(&d.day).size(12.5).color(TEXT)),
+                        egui::Label::new(RichText::new(&d.day).size(12.5).color(col_text())),
                     );
                     let fa = (d.allowed as f32 / max_side as f32).clamp(0.0, 1.0);
                     let fb = (d.blocked as f32 / max_side as f32).clamp(0.0, 1.0);
@@ -4377,21 +5093,21 @@ impl FileGuardApp {
                     ui.add(
                         egui::ProgressBar::new(fa)
                             .desired_width(bar_w)
-                            .fill(GREEN)
+                            .fill(col_patina())
                             .corner_radius(CornerRadius::same(4))
                             .text(RichText::new(format!("{}", fmt_num(d.allowed))).size(12.0)),
                     );
                     ui.add(
                         egui::ProgressBar::new(fb)
                             .desired_width(bar_w)
-                            .fill(RED)
+                            .fill(col_vermilion())
                             .corner_radius(CornerRadius::same(4))
                             .text(RichText::new(format!("{}", fmt_num(d.blocked))).size(12.0)),
                     );
                     ui.label(
                         RichText::new(format!("всего {}", fmt_num(d.allowed + d.blocked)))
                             .size(11.5)
-                            .color(MUTED),
+                            .color(col_muted()),
                     )
                     .on_hover_text(format!(
                         "Доля от максимума за день; максимум за период: {}",
@@ -4415,7 +5131,7 @@ impl FileGuardApp {
         );
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Поиск:").size(12.5).color(MUTED));
+            ui.label(RichText::new("Поиск:").size(12.5).color(col_muted()));
             ui.add(
                 egui::TextEdit::singleline(&mut self.audit_search)
                     .hint_text("действие, пользователь или описание")
@@ -4446,7 +5162,7 @@ impl FileGuardApp {
                 snap.audit.len()
             ))
             .size(12.5)
-            .color(MUTED),
+            .color(col_muted()),
         );
         ui.add_space(6.0);
 
@@ -4473,21 +5189,21 @@ impl FileGuardApp {
                                 egui::Label::new(
                                     RichText::new(time_full(a.timestamp_ms))
                                         .size(12.0)
-                                        .color(MUTED),
+                                        .color(col_muted()),
                                 ),
                             );
-                            badge(ui, &a.action, ACCENT, ACCENT_DARK);
-                            ui.label(RichText::new(&a.user).size(12.0).color(MUTED));
+                            badge(ui, &a.action, col_gold(), col_gold_pale());
+                            ui.label(RichText::new(&a.user).size(12.0).color(col_muted()));
                         });
                         ui.horizontal(|ui| {
                             ui.add_space(4.0);
                             ui.add(
-                                egui::Label::new(RichText::new(&a.details).size(12.5).color(TEXT))
+                                egui::Label::new(RichText::new(&a.details).size(12.5).color(col_text()))
                                     .wrap(),
                             );
                         });
                         if i + 1 < filtered.len() {
-                            ui.separator();
+                            hairline(ui);
                         }
                     }
                 });
@@ -4504,69 +5220,77 @@ impl FileGuardApp {
         page_header(
             ui,
             "Настройки FileGuard",
-            "Отдельное окно настроек: каждый раздел открывается своей вкладкой, все пункты видны сразу",
+            "Глобальные параметры защиты и журнала. Изменения сохраняются в защищённой базе службы",
         );
 
-        // Access status: the separate window must run elevated; if it was
-        // started without rights, offer a shielded relaunch button.
+        // Access notice: opening this window never asks for elevation; the
+        // window simply reports whether a save will need a UAC confirmation.
         let shield = shield_texture(&mut self.exe_icons, ui.ctx());
-        let mut relaunch = false;
-        card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                if can {
-                    status_dot(ui, GREEN);
-                    ui.label(
-                        RichText::new(
-                            "Окно настроек открыто от имени администратора — изменения разрешены",
-                        )
-                        .size(13.0)
-                        .strong()
-                        .color(GREEN),
-                    );
-                } else if !snap.connected {
-                    status_dot(ui, RED);
-                    ui.label(
-                        RichText::new("Нет связи со службой FileGuard: настройки недоступны")
-                            .size(13.0)
-                            .strong()
-                            .color(RED),
-                    );
-                } else {
-                    status_dot(ui, AMBER);
-                    ui.label(
-                        RichText::new(
-                            "Окно открыто без прав администратора — доступен только просмотр",
-                        )
-                        .size(13.0)
-                        .strong()
-                        .color(AMBER),
-                    );
-                    if ui
-                        .add(shielded_button(
-                            "Запустить от имени администратора",
-                            shield.as_ref(),
+        Frame::NONE
+            .fill(if !snap.connected {
+                col_vermilion_pale()
+            } else if can {
+                col_patina_pale()
+            } else {
+                col_amber_pale()
+            })
+            .stroke(Stroke::new(
+                1.0,
+                fade_color(
+                    if !snap.connected {
+                        col_vermilion()
+                    } else if can {
+                        col_patina()
+                    } else {
+                        col_amber()
+                    },
+                    0.45,
+                ),
+            ))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 9.0;
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 16.0), Sense::hover());
+                    let dot = if !snap.connected {
+                        col_vermilion()
+                    } else if can {
+                        col_patina()
+                    } else {
+                        col_amber()
+                    };
+                    ui.painter().circle_filled(dot_rect.center(), 3.0, dot);
+                    let (msg, bold) = if !snap.connected {
+                        ("Нет связи со службой FileGuard: настройки недоступны", true)
+                    } else if can {
+                        (
+                            "Права администратора подтверждены — изменения сохраняются сразу",
                             true,
-                        ))
-                        .on_hover_text(
-                            "Запустить отдельное окно настроек с правами администратора (UAC)",
                         )
-                        .clicked()
-                    {
-                        relaunch = true;
-                    }
-                }
+                    } else {
+                        (
+                            "Окно открыто без прав администратора — просмотр доступен сразу, при сохранении потребуется подтверждение UAC",
+                            false,
+                        )
+                    };
+                    ui.label(
+                        RichText::new(msg)
+                            .size(12.0)
+                            .color(col_ink())
+                            .strong(),
+                    );
+                    let _ = bold;
+                });
             });
-        });
-        if relaunch {
-            self.open_settings_window();
-        }
         ui.add_space(10.0);
 
         let mut tab = self.settings_tab;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+        let tabs_rect_top;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 0.0);
             for t in SettingsTab::ALL {
                 if tab_button(ui, t.title(), tab == t)
                     .on_hover_text(t.hint())
@@ -4576,12 +5300,18 @@ impl FileGuardApp {
                 }
             }
         });
+        tabs_rect_top = ui.cursor().top();
+        ui.painter().hline(
+            ui.max_rect().left()..=ui.max_rect().right(),
+            tabs_rect_top - 0.5,
+            Stroke::new(1.0, col_border()),
+        );
         self.settings_tab = tab;
-        ui.add_space(4.0);
+        ui.add_space(10.0);
         ui.label(
             RichText::new(self.settings_tab.hint())
                 .size(12.0)
-                .color(MUTED),
+                .color(col_muted()),
         );
         ui.add_space(10.0);
 
@@ -4590,120 +5320,191 @@ impl FileGuardApp {
             SettingsTab::Protection => {
                 card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    card_title(ui, "Глобальная защита");
-                    ui.add_space(4.0);
+                    // Big switch row: local pending value, saved by the
+                    // footer button (which asks for UAC when needed).
                     ui.horizontal(|ui| {
-                        status_dot(
-                            ui,
-                            if snap.settings.protection_enabled {
-                                GREEN
-                            } else {
-                                RED
-                            },
-                        );
-                        ui.label(
-                            RichText::new(if snap.settings.protection_enabled {
-                                "Глобальная защита включена"
-                            } else {
-                                "Глобальная защита отключена"
-                            })
-                            .size(15.0)
-                            .strong()
-                            .color(
-                                if snap.settings.protection_enabled {
-                                    GREEN
-                                } else {
-                                    RED
-                                },
-                            ),
-                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Защита файлов включена")
+                                    .font(display_font(16.0))
+                                    .color(col_ink()),
+                            );
+                            ui.label(
+                                RichText::new("Драйвер FileGuardFilter проверяет файловые операции по включённым правилам. При отключении драйвер остаётся загруженным и пропускает проверки.")
+                                    .size(12.0)
+                                    .color(col_muted()),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.checkbox(&mut self.settings_protection, "");
+                        });
                     });
-                    ui.add_space(8.0);
-                    let label = if snap.settings.protection_enabled {
-                        "Отключить защиту"
-                    } else {
-                        "Включить защиту"
-                    };
-                    let btn = if snap.settings.protection_enabled {
-                        danger_button(label)
-                    } else {
-                        accent_button(label)
-                    };
-                    if ui.add_enabled(can, btn).clicked() {
-                        let op = self.begin_op(if snap.settings.protection_enabled {
-                            "Защита отключена"
-                        } else {
-                            "Защита включена"
-                        });
-                        self.send(Command::SetProtection {
-                            op,
-                            enabled: !snap.settings.protection_enabled,
-                        });
-                    }
-                    if !can {
-                        ui.label(
-                            RichText::new("Требуются права администратора")
-                                .size(11.5)
-                                .color(AMBER),
-                        );
-                    }
                     ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Когда защита включена, драйвер применяет правила доступа ко всем защищённым объектам. Когда защита отключена, правила сохраняются, но не применяются: доступ ко всем файлам разрешён.")
-                            .size(12.0)
-                            .color(MUTED),
+                    let (r, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0),
+                        Sense::hover(),
                     );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Правила и профили доступа настраиваются в главном окне → «Правила доступа».")
-                            .size(11.5)
-                            .color(MUTED),
-                    );
+                    ui.painter()
+                        .rect_filled(r, CornerRadius::ZERO, col_border());
+                    ui.add_space(10.0);
+
+                    egui::Grid::new("settings_protection_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Состояние")
+                                        .size(12.0)
+                                        .color(col_ink())
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new("Обновляется службой каждые ~900 мс")
+                                        .size(11.0)
+                                        .color(col_faint()),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (label, dot) = if !snap.connected {
+                                    ("Служба недоступна", col_vermilion())
+                                } else if snap.settings.protection_enabled {
+                                    if snap.overview.driver.connected {
+                                        ("Защита включена · драйвер активен", col_patina())
+                                    } else {
+                                        ("Защита включена · драйвер не подключён", col_amber())
+                                    }
+                                } else {
+                                    ("Защита отключена", col_vermilion())
+                                };
+                                status_dot(ui, dot);
+                                ui.label(RichText::new(label).size(12.0).color(col_ink()));
+                            });
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("Правил включено")
+                                    .size(12.0)
+                                    .color(col_ink())
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} из {}",
+                                    snap.overview.enabled_rules, snap.overview.total_rules
+                                ))
+                                .font(display_font(15.0))
+                                .color(col_ink()),
+                            );
+                            ui.end_row();
+
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Что меняется")
+                                        .size(12.0)
+                                        .color(col_ink())
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new("Только глобальный переключатель")
+                                        .size(11.0)
+                                        .color(col_faint()),
+                                );
+                            });
+                            ui.label(
+                                RichText::new("Отдельные правила, приложения и профили доступа настраиваются в основном окне → «Правила доступа».")
+                                    .size(11.5)
+                                    .color(col_muted()),
+                            );
+                            ui.end_row();
+                        });
                 });
             }
             SettingsTab::Journal => {
                 card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    card_title(ui, "Журнал событий");
                     ui.label(
-                        RichText::new("Срок хранения записей журнала (дней):")
-                            .size(12.5)
-                            .color(MUTED),
+                        RichText::new("Срок хранения журнала")
+                            .font(display_font(15.5))
+                            .color(col_ink()),
                     );
-                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("События старше указанного срока удаляются службой раз в 5 минут")
+                            .size(11.5)
+                            .color(col_muted()),
+                    );
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.add_enabled(
-                            can,
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add(
                             egui::DragValue::new(&mut self.settings_retention)
                                 .range(1..=3650)
                                 .speed(1),
                         );
-                        if ui
-                            .add_enabled(can, accent_button("Сохранить настройки"))
-                            .clicked()
-                        {
-                            let settings = Settings {
-                                protection_enabled: snap.settings.protection_enabled,
-                                retention_days: self.settings_retention.clamp(1, 3650),
-                            };
-                            let op = self.begin_op("Настройки сохранены");
-                            self.send(Command::UpdateSettings { op, settings });
+                        ui.label(RichText::new("дней").size(12.0).color(col_muted()));
+                        ui.add_space(8.0);
+                        for d in [7i64, 30, 90, 365] {
+                            let selected = self.settings_retention == d;
+                            let btn = egui::Button::new(
+                                RichText::new(d.to_string())
+                                    .size(11.5)
+                                    .color(if selected { col_on_gold() } else { col_ink() })
+                                    .strong(),
+                            )
+                            .fill(if selected { col_gold() } else { col_deep() })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if selected { col_gold_deep() } else { col_border_strong() },
+                            ))
+                            .corner_radius(CornerRadius::same(3));
+                            if ui.add(btn).clicked() {
+                                self.settings_retention = d;
+                            }
                         }
                     });
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Записи журнала старше указанного срока автоматически удаляются службой (проверка каждые 5 минут).")
-                            .size(11.5)
-                            .color(MUTED),
-                    );
-                    if !can {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Требуются права администратора")
-                                .size(11.5)
-                                .color(AMBER),
-                        );
-                    }
+                    ui.add_space(10.0);
+                    egui::Grid::new("settings_journal_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("В журнале сейчас")
+                                    .size(12.0)
+                                    .color(col_ink())
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} событий · {} заблокировано · {} разрешено",
+                                    fmt_num(snap.overview.events_total.max(0)),
+                                    fmt_num(snap.overview.events_blocked),
+                                    fmt_num(snap.overview.events_allowed),
+                                ))
+                                .font(mono_font(11.5))
+                                .color(col_ink()),
+                            );
+                            ui.end_row();
+                            ui.label(
+                                RichText::new("База данных")
+                                    .size(12.0)
+                                    .color(col_ink())
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · WAL · только SYSTEM и Администраторы",
+                                    if snap.info.db_path.is_empty() {
+                                        "—"
+                                    } else {
+                                        &snap.info.db_path
+                                    }
+                                ))
+                                .font(mono_font(11.5))
+                                .color(col_ink()),
+                            );
+                            ui.end_row();
+                        });
                 });
             }
             SettingsTab::Service => {
@@ -4712,7 +5513,7 @@ impl FileGuardApp {
                     ui.horizontal(|ui| {
                         card_title(ui, "Служба и драйвер");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Обновить сейчас").clicked() {
+                            if ui.add(ghost_button("Обновить сейчас")).clicked() {
                                 self.send(Command::Refresh);
                             }
                         });
@@ -4836,52 +5637,162 @@ impl FileGuardApp {
                                 snap.info.autostart_command
                             ))
                             .size(11.0)
-                            .color(MUTED),
+                            .color(col_muted()),
                         );
                     }
                     ui.add_space(8.0);
                     if snap.connected {
                         if !snap.info.autostart {
                             ui.horizontal(|ui| {
-                                status_dot(ui, AMBER);
+                                status_dot(ui, col_amber());
                                 ui.label(
                                     RichText::new("Автозагрузка клиента не зарегистрирована: при входе в систему FileGuard не запустится автоматически")
-                                        .size(12.5)
-                                        .color(AMBER),
+                                        .size(12.0)
+                                        .color(col_amber()),
                                 );
                             });
                         } else if snap.info.self_protected && snap.info.can_manage {
                             ui.horizontal(|ui| {
-                                status_dot(ui, GREEN);
+                                status_dot(ui, col_patina());
                                 ui.label(
                                     RichText::new("Служба защищена от остановки и отключения, автозагрузка активна")
-                                        .size(12.5)
-                                        .color(GREEN),
+                                        .size(12.0)
+                                        .color(col_patina_deep()),
                                 );
                             });
                         }
                     }
                     ui.horizontal(|ui| {
-                        status_dot(ui, GREEN);
+                        status_dot(ui, col_patina());
                         ui.label(
                             RichText::new("Хранилище защищено (SYSTEM, Администраторы)")
-                                .size(12.5)
-                                .color(GREEN),
+                                .size(12.0)
+                                .color(col_patina_deep()),
                         );
                     });
                     ui.label(
                         RichText::new("Каталог C:\\ProgramData\\FileGuard и файлы базы данных и журнала службы доступны только SYSTEM и группе Администраторы (защищённый DACL без наследования).")
                             .size(11.5)
-                            .color(MUTED),
+                            .color(col_muted()),
                     );
                 });
             }
         }
+
+        // ---- footer: hint on the left, Отмена / Сохранить on the right.
+        // Saving is the only action that may ask for elevation: with
+        // management rights the command goes straight to the service, without
+        // them the window starts an elevated `--apply-settings` helper.
+        ui.add_space(12.0);
+        let (r, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(r, CornerRadius::ZERO, col_border());
+        ui.add_space(10.0);
+        let dirty = self.settings_dirty();
+        let mut do_cancel = false;
+        let mut do_save = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if !snap.connected {
+                    "Служба недоступна — сохранение невозможно"
+                } else if !can {
+                    "При сохранении потребуется подтверждение UAC"
+                } else if dirty {
+                    "Есть несохранённые изменения"
+                } else {
+                    "Изменения сохраняются в защищённой базе службы"
+                })
+                .font(mono_font(9.5))
+                .color(col_faint()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let save_btn = if can {
+                    accent_button("Сохранить")
+                } else {
+                    shielded_button("Сохранить", shield.as_ref(), true)
+                };
+                if ui
+                    .add_enabled(dirty && snap.connected, save_btn)
+                    .on_hover_text(if can {
+                        "Сохранить настройки в службе"
+                    } else {
+                        "Сохранить настройки (потребуется подтверждение UAC)"
+                    })
+                    .clicked()
+                {
+                    do_save = true;
+                }
+                if ui.add(ghost_button("Отмена")).clicked() {
+                    do_cancel = true;
+                }
+            });
+        });
+        if do_cancel {
+            if let Some((prot, days)) = self.last_settings {
+                self.settings_protection = prot;
+                self.settings_retention = days;
+            }
+            if self.window_mode == WindowMode::Settings {
+                self.close_window = true;
+            }
+        }
+        if do_save {
+            self.save_settings(self.window_mode == WindowMode::Settings);
+        }
         ui.add_space(6.0);
     }
 
+    /// True when the local settings form differs from the last values
+    /// confirmed by the service (or is not initialised yet).
+    fn settings_dirty(&self) -> bool {
+        if !self.snap.connected {
+            return false;
+        }
+        match self.last_settings {
+            Some(last) => {
+                last.0 != self.settings_protection
+                    || last.1 != self.settings_retention.clamp(1, 3650)
+            }
+            None => true,
+        }
+    }
+
+    /// Applies the local settings form. With management rights the command is
+    /// sent straight to the service; otherwise the current executable is
+    /// started elevated with `--apply-settings <0|1> <days>` (one UAC prompt),
+    /// and that helper sends the update and exits.
+    fn save_settings(&mut self, _from_settings_window: bool) {
+        let snap = self.snap.clone();
+        let enabled = self.settings_protection;
+        let days = self.settings_retention.clamp(1, 3650);
+        if snap.connected && snap.info.can_manage {
+            let op = self.begin_op("Настройки сохранены");
+            self.send(Command::UpdateSettings {
+                op,
+                settings: Settings {
+                    protection_enabled: enabled,
+                    retention_days: days,
+                },
+            });
+        } else {
+            let params = format!(
+                "--apply-settings {} {}",
+                if enabled { 1 } else { 0 },
+                days
+            );
+            match launch_elevated_with_params(&params, "Подтверждение прав") {
+                Ok(()) => self.note(
+                    true,
+                    "Подтвердите повышение прав в окне UAC — новые настройки будут сохранены службой.",
+                ),
+                Err(e) => self.note(false, e),
+            }
+        }
+    }
+
     // =======================================================================
-    // Modals (pending confirmations, add chooser, rule editor, delete confirm)
+    // Modals (pending confirmations, rule editor, delete confirm)
     // =======================================================================
 
     /// Card with the list of pending "ask user" confirmations for the main
@@ -4894,29 +5805,42 @@ impl FileGuardApp {
         }
         let pending = snap.overview.pending.clone();
         let rules = snap.rules.clone();
+        let mut open_rules = false;
         Frame::NONE
-            .fill(Color32::from_rgb(34, 29, 16))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(146, 108, 26)))
-            .corner_radius(CornerRadius::same(12))
+            .fill(col_card())
+            .stroke(Stroke::new(1.0, col_border()))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    badge(ui, "ТРЕБУЕТСЯ РЕШЕНИЕ", Color32::from_rgb(30, 20, 0), AMBER);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    badge(ui, "Требуется решение", col_on_gold(), col_gold());
                     ui.label(
                         RichText::new(format!("Запросы доступа: {}", pending.len()))
-                            .size(15.0)
-                            .strong()
-                            .color(AMBER),
+                            .font(display_font(15.5))
+                            .color(col_ink()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Открыть правила").clicked() {
-                            self.page = Page::Rules;
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new("Открыть правила →")
+                                        .size(11.5)
+                                        .color(col_patina_deep()),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            open_rules = true;
                         }
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new("Доступ заблокирован до вашего решения")
                                 .size(11.0)
-                                .color(MUTED),
+                                .color(col_muted()),
                         );
                     });
                 });
@@ -4938,13 +5862,16 @@ impl FileGuardApp {
                     ui.label(
                         RichText::new(format!("… и ещё {} запрос(ов)", pending.len() - 16))
                             .size(11.0)
-                            .color(MUTED),
+                            .color(col_muted()),
                     );
                 }
                 if let Some((ev, act)) = chosen {
                     self.handle_event_action(&ev, act, &rules);
                 }
             });
+        if open_rules {
+            self.page = Page::Rules;
+        }
     }
 
     fn pending_row(
@@ -4964,9 +5891,9 @@ impl FileGuardApp {
         );
         let mut action: Option<NotifAction> = None;
         Frame::NONE
-            .fill(Color32::from_rgb(25, 33, 48))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(70, 58, 28)))
-            .corner_radius(CornerRadius::same(9))
+            .fill(col_panel())
+            .stroke(Stroke::new(1.0, col_border()))
+            .corner_radius(CornerRadius::same(3))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -4978,17 +5905,16 @@ impl FileGuardApp {
                     } else {
                         proc_short(&ev.process)
                     };
-                    ui.label(RichText::new(app_name).size(14.5).strong().color(TEXT));
-                    badge(
-                        ui,
-                        "СПРАШИВАТЬ ПОЛЬЗОВАТЕЛЯ",
-                        Color32::from_rgb(14, 48, 66),
-                        Color32::from_rgb(165, 230, 255),
+                    ui.label(
+                        RichText::new(app_name)
+                            .font(display_font(14.0))
+                            .color(col_ink()),
                     );
+                    badge(ui, "Спрашивать пользователя", col_on_gold(), col_gold());
                     ui.label(
                         RichText::new(format!("PID {}", ev.pid))
-                            .size(11.0)
-                            .color(MUTED),
+                            .font(mono_font(10.5))
+                            .color(col_muted()),
                     );
                     if !stack_buttons {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5013,11 +5939,11 @@ impl FileGuardApp {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let w = ui.available_width().max(120.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Объект:").size(11.0).color(MUTED));
+                            ui.label(RichText::new("Объект:").size(11.0).color(col_muted()));
                             let r = ui.add_sized(
                                 [(w - 58.0).max(100.0), 18.0],
                                 egui::Label::new(
-                                    RichText::new(&ev.path).size(12.5).strong().color(TEXT),
+                                    RichText::new(&ev.path).size(12.5).strong().color(col_text()),
                                 )
                                 .truncate(),
                             );
@@ -5031,7 +5957,7 @@ impl FileGuardApp {
                         };
                         let r = ui.add_sized(
                             [w, 15.0],
-                            egui::Label::new(RichText::new(&app_line).size(11.0).color(MUTED))
+                            egui::Label::new(RichText::new(&app_line).size(11.0).color(col_muted()))
                                 .truncate(),
                         );
                         let _ = r.on_hover_text(&app_line);
@@ -5052,7 +5978,7 @@ impl FileGuardApp {
                         );
                         let r = ui.add_sized(
                             [w, 15.0],
-                            egui::Label::new(RichText::new(&meta).size(11.0).color(MUTED))
+                            egui::Label::new(RichText::new(&meta).size(11.0).color(col_muted()))
                                 .truncate(),
                         );
                         let tip = if ev.user_sid.is_empty() {
@@ -5389,92 +6315,6 @@ impl FileGuardApp {
         }
     }
 
-    fn show_add_chooser(&mut self, ctx: &egui::Context) {
-        if !self.add_chooser {
-            return;
-        }
-        let mut chosen: Option<Option<(String, String)>> = None;
-        let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::unique("fg_add_chooser"))
-            .frame(
-                Frame::NONE
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(20)),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(520.0);
-                ui.label(RichText::new("Что защитить?").size(19.0).strong().color(TEXT));
-                ui.label(
-                    RichText::new("Выберите тип объекта. После выбора откроется отдельное окно настройки правила доступа.")
-                        .size(12.5)
-                        .color(MUTED),
-                );
-                ui.add_space(14.0);
-
-                ui.columns(3, |cols| {
-                    if cols[0].add(accent_button("Файл...")).clicked() {
-                        if let Some(p) = rfd::FileDialog::new().set_title("Выберите файл для защиты").pick_file() {
-                            chosen = Some(Some((p.to_string_lossy().to_string(), "file".to_string())));
-                        }
-                    }
-                    cols[0].label(RichText::new("Один конкретный файл").size(11.5).color(MUTED));
-                    if cols[1].add(accent_button("Папка...")).clicked() {
-                        if let Some(p) = rfd::FileDialog::new().set_title("Выберите папку для защиты").pick_folder() {
-                            chosen = Some(Some((p.to_string_lossy().to_string(), "folder".to_string())));
-                        }
-                    }
-                    cols[1].label(RichText::new("Папка (с вложенными файлами)").size(11.5).color(MUTED));
-                    let disk_clicked = cols[2].add(accent_button("Указать вручную")).clicked();
-                    cols[2].label(RichText::new("любой путь или корень диска").size(11.5).color(MUTED));
-                    if disk_clicked {
-                        chosen = Some(None);
-                    }
-                });
-                ui.add_space(14.0);
-                ui.label(RichText::new("Целый диск:").size(12.5).color(MUTED));
-                ui.add_space(4.0);
-                let drives = drives();
-                ui.horizontal_wrapped(|ui| {
-                    for d in &drives {
-                        if ui.add(ghost_button(d)).clicked() {
-                            chosen = Some(Some((d.clone(), "disk".to_string())));
-                        }
-                    }
-                });
-                ui.add_space(12.0);
-                Frame::NONE
-                    .fill(ACCENT_DARK)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Окно правила защиты откроется отдельно от имени администратора — потребуется подтверждение UAC.")
-                                .size(11.5)
-                                .color(Color32::from_rgb(191, 219, 254)),
-                        );
-                    });
-                ui.add_space(12.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.add(ghost_button("Отмена")).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if modal.should_close() {
-            cancel = true;
-        }
-        if let Some(initial) = chosen {
-            self.add_chooser = false;
-            self.open_editor_new(initial);
-        } else if cancel {
-            self.add_chooser = false;
-        }
-    }
-
     /// Renders the add/edit rule form: header, tab strip, scrollable tab
     /// body, error banner, summary and footer. Used by the separate elevated
     /// rule-editor window. Returns `(save_requested, cancel_requested)`.
@@ -5484,41 +6324,39 @@ impl FileGuardApp {
         ed: &mut RuleEditor,
         max_scroll_height: f32,
     ) -> (bool, bool) {
-        let can_save = self.can_manage() && ed.pending_op.is_none();
+        let shield = shield_texture(&mut self.exe_icons, ui.ctx());
+        let elevated_now = is_process_elevated();
+        let can_save = self.snap.connected && ed.pending_op.is_none();
         let is_new = matches!(ed.kind, EditorKind::New);
         let mut save = false;
         let mut cancel = false;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            draw_logo(ui, 34.0);
             ui.label(
                 RichText::new(if is_new {
                     "Новое правило защиты"
                 } else {
                     "Редактирование правила защиты"
                 })
-                .size(19.0)
-                .strong()
-                .color(TEXT),
+                .font(display_font(20.0))
+                .color(col_ink()),
             );
             if !is_new {
                 if let EditorKind::Edit(id) = ed.kind {
-                    badge(
-                        ui,
-                        &format!("ID {id}"),
-                        MUTED,
-                        Color32::from_rgb(38, 48, 66),
-                    );
+                    badge(ui, &format!("ID {id}"), col_muted(), col_neutral_bg());
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Объектов: {} · Приложений: {} · Профилей: {}",
+                        "Объектов: {} · Приложений: {} · Исключений: {}",
                         ed.rule.paths.len(),
                         ed.rule.processes.len(),
                         ed.rule.exceptions.len()
                     ))
                     .size(11.5)
-                    .color(MUTED),
+                    .color(col_muted()),
                 );
             });
         });
@@ -5533,8 +6371,11 @@ impl FileGuardApp {
                 let label = match t {
                     EditorTab::General => t.title().to_string(),
                     EditorTab::Objects => format!("{} ({})", t.title(), ed.rule.paths.len()),
-                    EditorTab::Apps => format!("{} ({})", t.title(), ed.rule.processes.len()),
-                    EditorTab::Profiles => format!("{} ({})", t.title(), ed.rule.exceptions.len()),
+                    EditorTab::Apps => format!(
+                        "{} ({})",
+                        t.title(),
+                        ed.rule.processes.len() + ed.rule.processes_deny.len() + ed.rule.exceptions.len()
+                    ),
                 };
                 if tab_button(ui, &label, ed.tab == t).clicked() {
                     ed.tab = t;
@@ -5542,39 +6383,31 @@ impl FileGuardApp {
                 }
             }
         });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
+        hairline(ui);
 
         ScrollArea::vertical()
-                    .id_salt("fg_editor_scroll")
-                    .max_height(max_scroll_height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width() - 12.0);
+            .id_salt("fg_editor_scroll")
+            .max_height(max_scroll_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width() - 12.0);
 
-                        match ed.tab {
-                            EditorTab::General => {
+                match ed.tab {
+                    EditorTab::General => {
                         // ---- name
-                        ui.label(RichText::new("Название правила").size(12.5).color(MUTED));
+                        ui.label(RichText::new("Название правила").size(12.5).color(col_muted()));
                         ui.add(egui::TextEdit::singleline(&mut ed.rule.name).hint_text("например, «Секретные документы»").desired_width(f32::INFINITY));
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
 
-                        // ---- mode
-                        ui.label(RichText::new("Режим доступа").size(12.5).color(MUTED));
-                        egui::ComboBox::from_id_salt("editor_mode")
-                            .width(360.0)
-                            .selected_text(mode_name(ed.rule.mode))
-                            .show_ui(ui, |ui| {
-                                for m in [FG_MODE_DENY_ALL, FG_MODE_ALLOW_LISTED, FG_MODE_DENY_LISTED, FG_MODE_ASK, FG_MODE_TRUSTED_ONLY] {
-                                    ui.selectable_value(&mut ed.rule.mode, m, mode_name(m));
-                                }
-                            });
-                        ui.label(RichText::new(mode_description(ed.rule.mode)).size(12.0).color(MUTED));
-                        ui.add_space(8.0);
+                        // ---- mode: one card per mode answering in plain
+                        // words "who is allowed and who is blocked".
+                        ui.label(RichText::new("Режим доступа — кому разрешён доступ к объектам правила").size(12.5).color(col_muted()));
+                        ui.add_space(3.0);
+                        editor_mode_cards(ui, ed, "editor_mode_card");
+                        ui.add_space(6.0);
 
                         // ---- operations
-                        ui.label(RichText::new("Операции, на которые действует правило").size(12.5).color(MUTED));
+                        ui.label(RichText::new("Операции, на которые действует правило").size(12.5).color(col_muted()));
                         ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
                             for (bit, name) in ACCESS_ITEMS {
@@ -5582,8 +6415,14 @@ impl FileGuardApp {
                                 if ui.checkbox(&mut on, name).changed() {
                                     if on {
                                         ed.rule.access_mask |= bit;
+                                        if bit == FG_ACCESS_READ {
+                                            ed.rule.access_mask |= FG_ACCESS_LIST_DIR;
+                                        }
                                     } else {
                                         ed.rule.access_mask &= !bit;
+                                        if bit == FG_ACCESS_READ {
+                                            ed.rule.access_mask &= !FG_ACCESS_LIST_DIR;
+                                        }
                                     }
                                 }
                             }
@@ -5595,61 +6434,96 @@ impl FileGuardApp {
                             if ui.small_button("Снять все").clicked() {
                                 ed.rule.access_mask = 0;
                             }
-                            ui.label(RichText::new(format!("маска: {} (0x{:X})", access_mask_names(ed.rule.access_mask), mask_for_editor(ed.rule.access_mask))).size(11.5).color(MUTED));
+                            ui.label(
+                                RichText::new(format!(
+                                    "Действует на: {}",
+                                    access_mask_names(ed.rule.access_mask)
+                                ))
+                                .size(11.5)
+                                .color(col_muted()),
+                            );
                         });
+                        ui.label(
+                            RichText::new("«Чтение и просмотр папок» также запрещает просматривать список файлов в папке (листинг каталога).")
+                                .size(11.0)
+                                .color(col_faint()),
+                        );
                         ui.add_space(8.0);
 
                         // ---- scope flags
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut ed.rule.recursive, "Рекурсивно (папка и всё вложенное)");
+                            if ui
+                                .checkbox(&mut ed.rule.recursive, "Рекурсивно (папка и всё вложенное)")
+                                .changed()
+                                && !ed.rule.recursive
+                            {
+                                editor_prune_exceptions(ed);
+                            }
                             ui.add_space(14.0);
                             ui.checkbox(&mut ed.rule.enabled, "Правило включено");
                         });
                         ui.add_space(10.0);
                         Frame::NONE
-                            .fill(CARD)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(10, 6))
+                            .fill(col_panel())
+                            .stroke(Stroke::new(1.0, col_border()))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.label(
                                     RichText::new(format!(
-                                        "В правиле: объектов — {}, приложений в списке — {}, профилей доступа — {}.",
+                                        "Итог: режим «{}» · объектов — {}, приложений — {}, исключений — {}.",
+                                        mode_name(ed.rule.mode),
                                         ed.rule.paths.len(),
                                         ed.rule.processes.len(),
                                         ed.rule.exceptions.len()
                                     ))
                                     .size(12.0)
-                                    .color(TEXT),
+                                    .color(col_text()),
                                 );
                                 ui.label(
-                                    RichText::new("Все разделы редактора видны в строке вкладок выше: «Основное», «Защищаемые объекты», «Приложения», «Профили доступа» — ничего не спрятано ниже.")
+                                    RichText::new("Объекты, приложения и исключения настраиваются на вкладках выше.")
                                         .size(11.5)
-                                        .color(MUTED),
+                                        .color(col_muted()),
                                 );
                             });
-                            }
-                            EditorTab::Objects => {
+                    }
+                    EditorTab::Objects => {
                         // ---- paths
-                        ui.label(RichText::new("Защищаемые объекты").size(13.5).strong().color(TEXT));
-                        ui.label(RichText::new("Можно добавить сразу несколько файлов или папок. Заранее разрешённые приложения и объекты для них настраиваются на вкладке «Профили доступа».").size(11.5).color(MUTED));
-                        ui.add_space(4.0);
+                        ui.label(RichText::new("Защищаемые объекты").size(13.5).strong().color(col_text()));
+                        ui.label(RichText::new("Файлы, папки и диски, к которым применяется правило. Приложения и исключения настраиваются на вкладке «Приложения и исключения».").size(11.5).color(col_muted()));
+                        ui.add_space(6.0);
                         if ed.rule.paths.is_empty() {
-                            ui.label(RichText::new("Пути пока не добавлены — добавьте хотя бы один файл, папку или диск.").size(12.0).color(AMBER));
+                            Frame::NONE
+                                .fill(col_amber_pale())
+                                .stroke(Stroke::new(1.0, fade_color(col_amber(), 0.45)))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(RichText::new("Пути пока не добавлены — добавьте хотя бы один файл, папку или диск.").size(12.0).color(col_amber()));
+                                });
+                            ui.add_space(4.0);
                         }
                         let editor_paths = ed.rule.paths.clone();
                         let mut remove_path: Option<usize> = None;
                         for (i, p) in editor_paths.iter().enumerate() {
                             let (kfg, kbg) = kind_color(&p.kind);
                             Frame::NONE
-                                .fill(CARD)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 6))
+                                .fill(col_panel())
+                                .stroke(Stroke::new(1.0, col_border()))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         badge(ui, kind_name(&p.kind), kfg, kbg);
-                                        let r = ui.add(egui::Label::new(RichText::new(&p.path).size(12.5).color(TEXT)).truncate());
+                                        let w = (ui.available_width() - 78.0).max(80.0);
+                                        let r = ui.add_sized(
+                                            [w, 18.0],
+                                            egui::Label::new(RichText::new(&p.path).size(12.5).color(col_text()))
+                                                .truncate(),
+                                        );
                                         let _ = r.on_hover_text(&p.path);
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if ui.small_button("Удалить").clicked() {
@@ -5658,13 +6532,14 @@ impl FileGuardApp {
                                         });
                                     });
                                 });
-                            ui.add_space(3.0);
+                            ui.add_space(4.0);
                         }
                         if let Some(i) = remove_path {
                             ed.rule.paths.remove(i);
                             editor_prune_exceptions(ed);
+                            ed.error = None;
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui.add(ghost_button("Выбрать файлы...")).clicked() {
                                 if let Some(paths) = rfd::FileDialog::new()
@@ -5716,7 +6591,7 @@ impl FileGuardApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut ed.manual_path)
                                     .hint_text("C:\\Папка, C:\\file.txt или E:\\")
-                                    .desired_width(360.0),
+                                    .desired_width(340.0),
                             );
                             if ui.button("Добавить путь").clicked() {
                                 let raw = ed.manual_path.clone();
@@ -5726,65 +6601,120 @@ impl FileGuardApp {
                                 }
                             }
                         });
-                            }
-                            EditorTab::Apps => {
-                        // ---- processes
-                        if ed.rule.mode == FG_MODE_DENY_ALL {
-                            Frame::NONE
-                                .fill(AMBER_DARK)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("Режим «Запретить всем»: доступ запрещён всем приложениям, список процессов пока не применяется. Как только вы добавите приложение, правило автоматически переключится на режим «Разрешить только перечисленным» — доступ будет разрешён только приложениям из списка.")
-                                            .size(12.0)
-                                            .color(AMBER),
-                                    );
-                                });
-                            ui.add_space(4.0);
-                        }
-                        {
+                        ui.add_space(10.0);
+                        Frame::NONE
+                            .fill(col_panel())
+                            .stroke(Stroke::new(1.0, col_border()))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(if ed.rule.recursive {
+                                        "Рекурсивно: правило действует на саму папку и все вложенные файлы и папки."
+                                    } else {
+                                        "Без вложенности: правило действует только на указанные объекты, вложенные файлы не защищены."
+                                    })
+                                    .size(11.5)
+                                    .color(col_muted()),
+                                );
+                            });
+                    }
+                    EditorTab::Apps => {
+                        // ---- what the lists mean in the current mode
+                        let banner = match ed.rule.mode {
+                            FG_MODE_DENY_ALL => "Режим «Запретить всем»: доступ запрещён всем приложениям. Открыть доступ конкретному приложению к конкретному объекту можно только исключением — добавьте его в разделе «Исключения» ниже.",
+                            FG_MODE_ALLOW_LISTED | FG_MODE_TRUSTED_ONLY => "Режим «Разрешить только приложениям из списка»: приложения из основного списка получают доступ ко всему правилу, всем остальным доступ запрещён. Исключения ниже точечно разрешают отдельным приложениям отдельные объекты.",
+                            FG_MODE_DENY_LISTED => "Режим «Запретить приложениям из списка»: приложения из основного списка не имеют доступа, всем остальным доступ разрешён. Исключения ниже возвращают доступ отдельным приложениям к отдельным объектам.",
+                            FG_MODE_ASK => "Режим «Спрашивать при каждом доступе»: приложения из основного списка получают доступ сразу, у остальных доступ блокируется с уведомлением и кнопкой «Разрешить».",
+                            _ => "",
+                        };
+                        Frame::NONE
+                            .fill(col_gold_pale())
+                            .stroke(Stroke::new(1.0, fade_color(col_gold_deep(), 0.35)))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(banner).size(12.0).color(col_ink()));
+                            });
+                        ui.add_space(8.0);
+
+                        // ---- main process list (modes other than deny-all)
+                        if ed.rule.mode != FG_MODE_DENY_ALL {
                             let (list_title, hint) = match ed.rule.mode {
-                                FG_MODE_DENY_ALL => ("Приложения", "Добавьте одно или несколько приложений вручную или кнопкой «Выбрать программы...». Добавление приложения переключит правило в режим «Разрешить только перечисленным»."),
-                                FG_MODE_ALLOW_LISTED => ("Разрешённые приложения", "Доступ разрешён только приложениям из списка; остальные блокируются. Можно добавить сразу несколько приложений."),
-                                FG_MODE_DENY_LISTED => ("Запрещённые приложения", "Приложениям из списка доступ запрещён; остальные могут работать с объектом."),
-                                FG_MODE_ASK => ("Приложения с постоянным разрешением", "Приложения из списка работают без запроса; для остальных показывается уведомление."),
-                                _ => ("Доверенные приложения", "Доступ разрешён только доверенным приложениям из списка; остальные блокируются."),
+                                FG_MODE_ALLOW_LISTED | FG_MODE_TRUSTED_ONLY => (
+                                    "Основной список: приложениям разрешён доступ ко всему правилу",
+                                    "Добавьте приложения, которым можно работать с объектами правила. Остальным приложениям доступ запрещён.",
+                                ),
+                                FG_MODE_DENY_LISTED => (
+                                    "Основной список: приложениям доступ запрещён",
+                                    "Добавьте приложения, которым нельзя работать с объектами правила. Всем остальным приложениям доступ разрешён.",
+                                ),
+                                _ => (
+                                    "Основной список: приложения с доступом без запроса",
+                                    "Приложения из списка работают без вопросов; для остальных показывается уведомление с кнопкой «Разрешить».",
+                                ),
                             };
-                            ui.label(RichText::new(list_title).size(13.5).strong().color(TEXT));
-                            ui.label(RichText::new(hint).size(11.5).color(MUTED));
-                            ui.add_space(4.0);
+                            ui.label(RichText::new(list_title).size(13.5).strong().color(col_text()));
+                            ui.label(RichText::new(hint).size(11.5).color(col_muted()));
+                            ui.add_space(5.0);
+                            let (access, afg, abg) = process_access_right(ed.rule.mode);
+                            let procs = ed.rule.processes.clone();
+                            if procs.is_empty() {
+                                Frame::NONE
+                                    .fill(col_panel())
+                                    .stroke(Stroke::new(1.0, col_border()))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(RichText::new("Список пуст").size(12.0).color(col_muted()));
+                                    });
+                            }
                             let mut remove_proc: Option<usize> = None;
-                            ui.horizontal_wrapped(|ui| {
-                                if ed.rule.processes.is_empty() {
-                                    ui.label(RichText::new("Список пуст").size(12.0).color(MUTED));
-                                }
-                                for (i, p) in ed.rule.processes.iter().enumerate() {
-                                    Frame::NONE
-                                        .fill(CARD)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(8, 3))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                draw_exe_icon(ui, &mut self.exe_icons, p, 18.0);
-                                                ui.label(RichText::new(p).size(12.5).color(TEXT));
-                                                if ui.small_button("×").clicked() {
+                            for (i, p) in procs.iter().enumerate() {
+                                Frame::NONE
+                                    .fill(col_panel())
+                                    .stroke(Stroke::new(1.0, col_border()))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            draw_exe_icon(
+                                                ui,
+                                                &mut self.exe_icons,
+                                                &resolve_process_icon_path(p),
+                                                20.0,
+                                            );
+                                            let w = (ui.available_width() - 160.0).max(80.0);
+                                            let r = ui.add_sized(
+                                                [w, 18.0],
+                                                egui::Label::new(RichText::new(p).size(12.5).color(col_text()))
+                                                    .truncate(),
+                                            );
+                                            let _ = r.on_hover_text(p);
+                                            badge(ui, access, afg, abg);
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.small_button("Убрать").clicked() {
                                                     remove_proc = Some(i);
                                                 }
                                             });
                                         });
-                                }
-                            });
+                                    });
+                                ui.add_space(4.0);
+                            }
                             if let Some(i) = remove_proc {
                                 ed.rule.processes.remove(i);
+                                ed.error = None;
                             }
-                            ui.add_space(4.0);
+                            ui.add_space(5.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut ed.new_process)
                                         .hint_text("cmd.exe или C:\\Program Files\\App\\app.exe")
-                                        .desired_width(360.0),
+                                        .desired_width(340.0),
                                 );
                                 if ui.button("Добавить приложение").clicked() {
                                     let raw = ed.new_process.clone();
@@ -5814,88 +6744,179 @@ impl FileGuardApp {
                                     }
                                 }
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(10.0);
                         }
-                            }
-                            EditorTab::Profiles => {
-                        if ed.rule.mode != FG_MODE_DENY_ALL {
-                            ui.label(RichText::new("Заранее разрешённые приложения").size(13.5).strong().color(TEXT));
-                            ui.label(
-                                RichText::new("Отметьте один или несколько защищаемых объектов, добавьте одно или несколько приложений и нажмите «Дать доступ». Эти приложения смогут работать с отмеченными объектами без запроса; для остальных приложений действуют режим и списки правила. Профили не действуют в режиме «Запретить всем» и снимаются при добавлении приложения в чёрный список.")
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                            ui.add_space(4.0);
 
-                            let excs = ed.rule.exceptions.clone();
-                            let mut groups: Vec<(String, Vec<(usize, String)>)> = Vec::new();
-                            for (idx, ex) in excs.iter().enumerate() {
-                                if let Some(g) = groups.iter_mut().find(|(p, _)| editor_proc_overlap(p, &ex.process)) {
-                                    g.1.push((idx, ex.path.clone()));
-                                } else {
-                                    groups.push((ex.process.clone(), vec![(idx, ex.path.clone())]));
-                                }
-                            }
-                            if groups.is_empty() {
-                                ui.label(RichText::new("Профилей пока нет: приложения, не перечисленные в правиле, получают отказ согласно режиму.").size(12.0).color(MUTED));
-                            }
-                            let mut remove_exc: Option<usize> = None;
-                            let mut remove_group: Option<String> = None;
-                            for (proc_name, items) in &groups {
+                        // ---- explicit deny list
+                        if !ed.rule.processes_deny.is_empty() {
+                            ui.label(RichText::new("Чёрный список: доступ запрещён всегда").size(13.5).strong().color(col_text()));
+                            ui.label(RichText::new("Эти приложения не получают доступ ни при каком режиме и ни по каким исключениям.").size(11.5).color(col_muted()));
+                            ui.add_space(5.0);
+                            let deny = ed.rule.processes_deny.clone();
+                            let mut remove_deny: Option<usize> = None;
+                            for (i, p) in deny.iter().enumerate() {
                                 Frame::NONE
-                                    .fill(CARD)
-                                    .corner_radius(CornerRadius::same(6))
+                                    .fill(col_panel())
+                                    .stroke(Stroke::new(1.0, col_border()))
+                                    .corner_radius(CornerRadius::same(4))
                                     .inner_margin(Margin::symmetric(10, 6))
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.horizontal(|ui| {
-                                            ui.label(RichText::new(proc_name).size(12.5).strong().color(TEXT));
-                                            ui.label(RichText::new(format!("— объектов: {}", items.len())).size(11.5).color(MUTED));
+                                            draw_exe_icon(
+                                                ui,
+                                                &mut self.exe_icons,
+                                                &resolve_process_icon_path(p),
+                                                20.0,
+                                            );
+                                            let w = (ui.available_width() - 240.0).max(80.0);
+                                            let r = ui.add_sized(
+                                                [w, 18.0],
+                                                egui::Label::new(RichText::new(p).size(12.5).color(col_text()))
+                                                    .truncate(),
+                                            );
+                                            let _ = r.on_hover_text(p);
+                                            badge(ui, "Доступ запрещён", col_vermilion_deep(), col_vermilion_pale());
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if ui.small_button("Удалить профиль").clicked() {
-                                                    remove_group = Some(proc_name.clone());
+                                                if ui.small_button("Убрать").clicked() {
+                                                    remove_deny = Some(i);
                                                 }
                                             });
                                         });
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (idx, path) in items {
-                                                Frame::NONE
-                                                    .fill(PANEL)
-                                                    .corner_radius(CornerRadius::same(5))
-                                                    .inner_margin(Margin::symmetric(6, 2))
-                                                    .show(ui, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(RichText::new(path).size(11.5).color(TEXT));
-                                                            if ui.small_button("×").on_hover_text("Убрать объект из профиля").clicked() {
-                                                                remove_exc = Some(*idx);
-                                                            }
-                                                        });
-                                                    });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                            if let Some(i) = remove_deny {
+                                ed.rule.processes_deny.remove(i);
+                                ed.error = None;
+                            }
+                            ui.add_space(10.0);
+                        }
+
+                        // ---- exceptions: application + object
+                        ui.label(RichText::new("Исключения: приложение + объект").size(13.5).strong().color(col_text()));
+                        ui.label(
+                            RichText::new("Исключение разрешает указанному приложению доступ к выбранному объекту, даже если режим или списки правила его запрещают. Работает во всех режимах, включая «Запретить всем». Чёрный список сильнее исключений.")
+                                .size(11.5)
+                                .color(col_muted()),
+                        );
+                        ui.add_space(6.0);
+
+                        let excs = ed.rule.exceptions.clone();
+                        let mut groups: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+                        for (idx, ex) in excs.iter().enumerate() {
+                            if let Some(g) = groups.iter_mut().find(|(p, _)| editor_proc_overlap(p, &ex.process)) {
+                                g.1.push((idx, ex.path.clone()));
+                            } else {
+                                groups.push((ex.process.clone(), vec![(idx, ex.path.clone())]));
+                            }
+                        }
+                        if groups.is_empty() {
+                            Frame::NONE
+                                .fill(col_panel())
+                                .stroke(Stroke::new(1.0, col_border()))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(RichText::new("Исключений пока нет.").size(12.0).color(col_muted()));
+                                });
+                            ui.add_space(4.0);
+                        }
+                        let mut remove_exc: Option<usize> = None;
+                        let mut remove_group: Option<String> = None;
+                        for (proc_name, items) in &groups {
+                            Frame::NONE
+                                .fill(col_panel())
+                                .stroke(Stroke::new(1.0, col_border()))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        draw_exe_icon(
+                                            ui,
+                                            &mut self.exe_icons,
+                                            &resolve_process_icon_path(proc_name),
+                                            20.0,
+                                        );
+                                        let w = (ui.available_width() - 300.0).max(80.0);
+                                        let r = ui.add_sized(
+                                            [w, 18.0],
+                                            egui::Label::new(
+                                                RichText::new(proc_name).size(12.5).strong().color(col_text()),
+                                            )
+                                            .truncate(),
+                                        );
+                                        let _ = r.on_hover_text(proc_name);
+                                        badge(ui, "Доступ разрешён", col_patina_deep(), col_patina_pale());
+                                        ui.label(
+                                            RichText::new(format!("объектов: {}", items.len()))
+                                                .size(11.5)
+                                                .color(col_muted()),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.small_button("Убрать приложение").clicked() {
+                                                remove_group = Some(proc_name.clone());
                                             }
                                         });
                                     });
-                                ui.add_space(3.0);
-                            }
-                            if let Some(idx) = remove_exc {
-                                if idx < ed.rule.exceptions.len() {
-                                    ed.rule.exceptions.remove(idx);
-                                }
-                                ed.error = None;
-                            } else if let Some(proc_name) = remove_group {
-                                ed.rule.exceptions.retain(|ex| !editor_proc_overlap(&ex.process, &proc_name));
-                                ed.error = None;
-                            }
-
+                                    ui.add_space(3.0);
+                                    for (idx, path) in items {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(22.0);
+                                            let w = (ui.available_width() - 90.0).max(80.0);
+                                            let r = ui.add_sized(
+                                                [w, 18.0],
+                                                egui::Label::new(
+                                                    RichText::new(path).size(12.0).color(col_text()).monospace(),
+                                                )
+                                                .truncate(),
+                                            );
+                                            let _ = r.on_hover_text(path);
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui
+                                                    .small_button("Убрать")
+                                                    .on_hover_text("Убрать объект из исключения")
+                                                    .clicked()
+                                                {
+                                                    remove_exc = Some(*idx);
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
                             ui.add_space(4.0);
-                            let all_paths = ed.rule.paths.clone();
-                            ui.label(RichText::new(format!("1. Объекты для профиля — выбрано: {}", ed.grant_paths.len())).size(12.5).color(MUTED));
-                            if all_paths.is_empty() {
-                                ui.label(RichText::new("Сначала добавьте защищаемые объекты выше.").size(12.0).color(AMBER));
-                            } else {
-                                ui.horizontal_wrapped(|ui| {
+                        }
+                        if let Some(idx) = remove_exc {
+                            if idx < ed.rule.exceptions.len() {
+                                ed.rule.exceptions.remove(idx);
+                            }
+                            ed.error = None;
+                        } else if let Some(proc_name) = remove_group {
+                            ed.rule.exceptions.retain(|ex| !editor_proc_overlap(&ex.process, &proc_name));
+                            ed.error = None;
+                        }
+
+                        ui.add_space(8.0);
+                        Frame::NONE
+                            .fill(col_panel())
+                            .stroke(Stroke::new(1.0, col_border()))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new("Добавить исключение").size(13.0).strong().color(col_text()));
+                                ui.add_space(4.0);
+                                let all_paths = ed.rule.paths.clone();
+                                ui.label(RichText::new(format!("1. Объекты — отмечено: {}", ed.grant_paths.len())).size(12.5).color(col_muted()));
+                                if all_paths.is_empty() {
+                                    ui.label(RichText::new("Сначала добавьте защищаемые объекты на вкладке «Объекты».").size(12.0).color(col_amber()));
+                                } else {
                                     for p in &all_paths {
                                         let mut on = ed.grant_paths.iter().any(|g| g.eq_ignore_ascii_case(&p.path));
-                                        if ui.checkbox(&mut on, &p.path).changed() {
+                                        let label = format!("{}  ({})", p.path, kind_name(&p.kind));
+                                        if ui.checkbox(&mut on, RichText::new(label).size(12.0)).changed() {
                                             if on {
                                                 ed.grant_paths.push(p.path.clone());
                                             } else {
@@ -5903,177 +6924,189 @@ impl FileGuardApp {
                                             }
                                         }
                                     }
-                                });
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Отметить все объекты").clicked() {
-                                        ed.grant_paths = all_paths.iter().map(|p| p.path.clone()).collect();
-                                    }
-                                    if ui.small_button("Снять отметку").clicked() {
-                                        ed.grant_paths.clear();
-                                    }
-                                });
-                            }
-
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(format!("2. Приложения профиля — выбрано: {}", ed.grant_processes.len())).size(12.5).color(MUTED));
-                            let selected_procs = ed.grant_processes.clone();
-                            let mut remove_grant: Option<usize> = None;
-                            ui.horizontal_wrapped(|ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Отметить все объекты").clicked() {
+                                            ed.grant_paths = all_paths.iter().map(|p| p.path.clone()).collect();
+                                        }
+                                        if ui.small_button("Снять отметку").clicked() {
+                                            ed.grant_paths.clear();
+                                        }
+                                    });
+                                }
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(format!("2. Приложения — выбрано: {}", ed.grant_processes.len())).size(12.5).color(col_muted()));
+                                let selected_procs = ed.grant_processes.clone();
                                 if selected_procs.is_empty() {
-                                    ui.label(RichText::new("Приложения пока не выбраны").size(12.0).color(MUTED));
+                                    ui.label(RichText::new("Приложения пока не выбраны").size(12.0).color(col_muted()));
                                 }
+                                let mut remove_grant: Option<usize> = None;
                                 for (i, p) in selected_procs.iter().enumerate() {
-                                    Frame::NONE
-                                        .fill(CARD)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(8, 3))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new(p).size(12.0).color(TEXT));
-                                                if ui.small_button("×").clicked() {
-                                                    remove_grant = Some(i);
-                                                }
-                                            });
-                                        });
+                                    ui.horizontal(|ui| {
+                                        draw_exe_icon(
+                                            ui,
+                                            &mut self.exe_icons,
+                                            &resolve_process_icon_path(p),
+                                            18.0,
+                                        );
+                                        ui.label(RichText::new(p).size(12.0).color(col_text()));
+                                        if ui.small_button("Убрать").clicked() {
+                                            remove_grant = Some(i);
+                                        }
+                                    });
                                 }
-                            });
-                            if let Some(i) = remove_grant {
-                                if i < ed.grant_processes.len() {
-                                    ed.grant_processes.remove(i);
+                                if let Some(i) = remove_grant {
+                                    if i < ed.grant_processes.len() {
+                                        ed.grant_processes.remove(i);
+                                    }
                                 }
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add(ghost_button("Выбрать .exe...")).clicked() {
-                                    if let Some(paths) = rfd::FileDialog::new()
-                                        .set_title("Выберите одно или несколько приложений (.exe)")
-                                        .add_filter("Приложения", &["exe"])
-                                        .pick_files()
-                                    {
-                                        let mut errs = Vec::new();
-                                        for p in paths {
-                                            if !editor_add_grant_process(ed, &p.to_string_lossy()) {
-                                                if let Some(e) = ed.error.take() {
-                                                    errs.push(e);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.add(ghost_button("Выбрать .exe...")).clicked() {
+                                        if let Some(paths) = rfd::FileDialog::new()
+                                            .set_title("Выберите одно или несколько приложений (.exe)")
+                                            .add_filter("Приложения", &["exe"])
+                                            .pick_files()
+                                        {
+                                            let mut errs = Vec::new();
+                                            for p in paths {
+                                                if !editor_add_grant_process(ed, &p.to_string_lossy()) {
+                                                    if let Some(e) = ed.error.take() {
+                                                        errs.push(e);
+                                                    }
                                                 }
                                             }
-                                        }
-                                        if !errs.is_empty() {
-                                            ed.error = Some(errs.join("; "));
-                                        }
-                                    }
-                                }
-                                if !ed.rule.processes.is_empty() && ui.add(ghost_button("Взять из списка правила")).clicked() {
-                                    let procs = ed.rule.processes.clone();
-                                    for p in procs {
-                                        if ed.grant_processes.len() >= 16 {
-                                            ed.error = Some("В профиле допустимо не более 16 приложений за раз".into());
-                                            break;
-                                        }
-                                        if !ed.grant_processes.iter().any(|g| editor_proc_overlap(g, &p)) {
-                                            ed.grant_processes.push(p);
+                                            if !errs.is_empty() {
+                                                ed.error = Some(errs.join("; "));
+                                            }
                                         }
                                     }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut ed.new_grant_process)
-                                        .hint_text("chrome.exe или C:\\Program Files\\...\\app.exe")
-                                        .desired_width(360.0),
-                                );
-                                if ui.button("Добавить приложение").clicked() {
-                                    let raw = ed.new_grant_process.clone();
-                                    if editor_add_grant_process(ed, &raw) {
-                                        ed.new_grant_process.clear();
+                                    if !ed.rule.processes.is_empty() && ui.add(ghost_button("Взять из списка правила")).clicked() {
+                                        let procs = ed.rule.processes.clone();
+                                        for p in procs {
+                                            if ed.grant_processes.len() >= 16 {
+                                                ed.error = Some("В исключении допустимо не более 16 приложений за раз".into());
+                                                break;
+                                            }
+                                            if !ed.grant_processes.iter().any(|g| editor_proc_overlap(g, &p)) {
+                                                ed.grant_processes.push(p);
+                                            }
+                                        }
                                     }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            let can_grant = !ed.grant_paths.is_empty() && !ed.grant_processes.is_empty();
-                            let label = format!("3. Дать доступ выбранным ({} × {})", ed.grant_processes.len(), ed.grant_paths.len());
-                            if ui.add_enabled(can_grant, accent_button(&label)).clicked() {
-                                editor_add_profile(ed);
-                            }
-                        } else {
-                            Frame::NONE
-                                .fill(AMBER_DARK)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("Режим «Запретить всем»: профили доступа не действуют и не сохраняются. Выберите другой режим на вкладке «Основное» — например «Разрешить только перечисленным» или «Спрашивать пользователя».")
-                                            .size(12.0)
-                                            .color(AMBER),
-                                    );
                                 });
-                        }
-                            }
-                        }
-                    });
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut ed.new_grant_process)
+                                            .hint_text("chrome.exe или C:\\Program Files\\...\\app.exe")
+                                            .desired_width(340.0),
+                                    );
+                                    if ui.button("Добавить приложение").clicked() {
+                                        let raw = ed.new_grant_process.clone();
+                                        if editor_add_grant_process(ed, &raw) {
+                                            ed.new_grant_process.clear();
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                let can_grant = !ed.grant_paths.is_empty() && !ed.grant_processes.is_empty();
+                                let label = format!(
+                                    "3. Разрешить доступ выбранным ({} прил. × {} об.)",
+                                    ed.grant_processes.len(),
+                                    ed.grant_paths.len()
+                                );
+                                if ui.add_enabled(can_grant, accent_button(&label)).clicked() {
+                                    editor_add_profile(ed);
+                                }
+                            });
+                    }
+                }
+            });
 
         if let Some(err) = ed.error.clone() {
             ui.add_space(8.0);
             Frame::NONE
-                .fill(RED_DARK)
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 6))
+                .fill(col_vermilion_pale())
+                .stroke(Stroke::new(1.0, fade_color(col_vermilion(), 0.45)))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(err).size(12.5).color(RED));
+                    ui.label(RichText::new(err).size(12.0).color(col_vermilion_deep()));
                 });
         }
         ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
-                "Объектов: {} · Приложений: {} · Профилей доступа: {} · Операции: {}",
+                "Объектов: {} · Приложений: {} · Исключений: {} · Действует на: {}",
                 ed.rule.paths.len(),
                 ed.rule.processes.len(),
                 ed.rule.exceptions.len(),
                 access_mask_names(ed.rule.access_mask)
             ))
             .size(11.5)
-            .color(MUTED),
+            .color(col_muted()),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let save_btn = if is_new {
-                accent_button("Создать правило")
+            let title_new = if is_new { "Создать правило" } else { "Сохранить изменения" };
+            let save_btn = if elevated_now {
+                accent_button(title_new)
             } else {
-                accent_button("Сохранить изменения")
+                shielded_button(title_new, shield.as_ref(), true)
             };
-            if ui.add_enabled(can_save, save_btn).clicked() {
+            if ui
+                .add_enabled(can_save, save_btn)
+                .on_hover_text(if elevated_now {
+                    "Сохранить правило в службе FileGuard"
+                } else {
+                    "Сохранить правило в службе — потребуется подтверждение UAC"
+                })
+                .clicked()
+            {
                 save = true;
             }
             if ui.add(ghost_button("Отмена")).clicked() {
                 cancel = true;
             }
-            if !self.can_manage() {
+            if !self.snap.connected {
                 ui.label(
-                    RichText::new("Требуются права администратора")
+                    RichText::new("Служба недоступна — сохранение невозможно")
                         .size(12.0)
-                        .color(AMBER),
+                        .color(col_vermilion_deep()),
                 );
             } else if ed.pending_op.is_some() {
-                ui.label(RichText::new("Сохранение...").size(12.0).color(MUTED));
+                ui.label(RichText::new("Сохранение...").size(12.0).color(col_muted()));
+            } else if !elevated_now {
+                ui.label(
+                    RichText::new("При сохранении потребуется подтверждение UAC")
+                        .size(12.0)
+                        .color(col_amber()),
+                );
             }
         });
         (save, cancel)
     }
 
-    /// Validates the edited rule and sends `AddRule`/`UpdateRule` to the
-    /// worker. The editor stays open with `pending_op` set until
-    /// `apply_snapshot` reports the operation result.
+    /// Validates the edited rule and saves it. An elevated process sends
+    /// `AddRule`/`UpdateRule` straight to the worker; the ordinary
+    /// (non-elevated) editor/wizard instead starts the elevated `--apply-rule`
+    /// helper through UAC. The editor stays open with `pending_op` set until
+    /// the worker result (direct path) or the helper's result file arrives.
     fn editor_save(&mut self, ed: &mut RuleEditor) {
         let is_new = matches!(ed.kind, EditorKind::New);
         editor_prune_exceptions(ed);
+        // «Чтение и просмотр папок» always implies directory listing; keep
+        // the stored mask consistent even for rules built without the UI.
+        if ed.rule.access_mask & FG_ACCESS_READ != 0 {
+            ed.rule.access_mask |= FG_ACCESS_LIST_DIR;
+        }
         if ed.rule.access_mask == 0 {
             ed.tab = EditorTab::General;
             ed.error = Some("Выберите хотя бы одну операцию, на которую действует правило".into());
         } else if ed.rule.paths.is_empty() {
             ed.tab = EditorTab::Objects;
             ed.error = Some("Добавьте хотя бы один защищаемый путь".into());
-        } else {
+        } else if ed.pending_op.is_some() {
+            // A save is already in flight.
+        } else if is_process_elevated() {
             let success = if is_new {
                 "Правило защиты создано"
             } else {
@@ -6093,56 +7126,147 @@ impl FileGuardApp {
                     self.send(Command::UpdateRule { op, rule });
                 }
             }
+        } else {
+            match launch_rule_apply_elevated(&ed.rule, ed.kind) {
+                Ok(pending) => {
+                    ed.elevated = Some(pending);
+                    // Sentinel for the UI ("Сохранение..."); the real result
+                    // comes from the helper's result file.
+                    ed.pending_op = Some(0);
+                    ed.error = None;
+                }
+                Err(e) => ed.error = Some(e),
+            }
         }
     }
 
-    /// Root of the separate elevated rule-editor window (native decorations).
-    /// Shows the editor, a waiting state while `--edit` resolves against the
-    /// first connected snapshot, or an error with «Закрыть» when not found.
+    /// Picks up the result file of the elevated `--apply-rule` helper: `ok`
+    /// closes the rule window, `err:<text>` is shown in the form. Cleans up
+    /// the temp files and gives up after three minutes (for example when the
+    /// UAC prompt was cancelled in a way that still returned success).
+    fn poll_elevated_rule_save(&mut self) {
+        enum Outcome {
+            Pending,
+            Done(Result<(), String>),
+        }
+        let outcome = {
+            let Some(ed) = self.editor.as_mut() else {
+                return;
+            };
+            let Some(pending) = ed.elevated.as_ref() else {
+                return;
+            };
+            match std::fs::read_to_string(&pending.result_path) {
+                Ok(text) if !text.trim().is_empty() => {
+                    let text = text.trim().to_string();
+                    let req = pending.request_path.clone();
+                    let res = pending.result_path.clone();
+                    let _ = std::fs::remove_file(&req);
+                    let _ = std::fs::remove_file(&res);
+                    ed.elevated = None;
+                    ed.pending_op = None;
+                    if text == "ok" {
+                        Outcome::Done(Ok(()))
+                    } else {
+                        let msg = text.strip_prefix("err:").unwrap_or(&text).to_string();
+                        Outcome::Done(Err(if msg.is_empty() {
+                            "Не удалось сохранить правило".to_string()
+                        } else {
+                            msg
+                        }))
+                    }
+                }
+                _ if pending.started.elapsed() > Duration::from_secs(180) => {
+                    let req = pending.request_path.clone();
+                    let res = pending.result_path.clone();
+                    let _ = std::fs::remove_file(&req);
+                    let _ = std::fs::remove_file(&res);
+                    ed.elevated = None;
+                    ed.pending_op = None;
+                    Outcome::Done(Err(
+                        "Сохранение правила не завершено: подтверждение UAC было отменено или служба не ответила"
+                            .to_string(),
+                    ))
+                }
+                _ => Outcome::Pending,
+            }
+        };
+        match outcome {
+            Outcome::Pending => {}
+            Outcome::Done(Ok(())) => self.close_window = true,
+            Outcome::Done(Err(msg)) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.error = Some(msg);
+                }
+            }
+        }
+    }
+
+    /// Root of the separate rule-editor and quick-wizard windows (native
+    /// decorations). Both open WITHOUT elevation: the rule is composed
+    /// locally, and UAC is requested only when the user saves. `--edit` waits
+    /// for the first connected snapshot to resolve the rule, or shows an
+    /// error with «Закрыть» when it is not found.
     fn rule_editor_root(&mut self, root: &mut Ui) {
         let ctx = root.ctx().clone();
         if self.close_window {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
+        self.poll_elevated_rule_save();
+        if self.close_window {
+            self.editor = None;
+            self.rule_edit_error = None;
+            self.rule_edit_id = None;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let is_wizard = self.window_mode == WindowMode::RuleWizard;
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(18)))
+            .frame(Frame::NONE.fill(col_bg()).inner_margin(Margin::same(18)))
             .show(root, |ui| {
                 Frame::NONE
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(20))
+                    .fill(col_card())
+                    .stroke(Stroke::new(1.0, col_border()))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        if let Some(mut ed) = self.editor.take() {
-                            ui.set_min_height(ui.available_height());
+                        ui.set_min_height(ui.available_height());
+                        if is_wizard {
+                            if let Some(mut ed) = self.editor.take() {
+                                self.wizard_body(ui, &mut ed);
+                                if !self.close_window {
+                                    self.editor = Some(ed);
+                                }
+                            }
+                        } else if let Some(mut ed) = self.editor.take() {
                             let scroll_h = (ui.available_height() - 175.0).max(180.0);
                             let (save, cancel) = self.editor_body(ui, &mut ed, scroll_h);
                             if cancel {
                                 self.close_window = true;
-                                return;
-                            }
-                            if save {
+                            } else if save {
                                 self.editor_save(&mut ed);
                             }
-                            self.editor = Some(ed);
+                            if !self.close_window {
+                                self.editor = Some(ed);
+                            }
                         } else if let Some(err) = self.rule_edit_error.clone() {
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new("Не удалось открыть правило защиты")
-                                    .size(19.0)
-                                    .strong()
-                                    .color(TEXT),
+                                    .font(display_font(20.0))
+                                    .color(col_ink()),
                             );
                             ui.add_space(10.0);
                             Frame::NONE
-                                .fill(RED_DARK)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(10, 6))
+                                .fill(col_vermilion_pale())
+                                .stroke(Stroke::new(1.0, fade_color(col_vermilion(), 0.45)))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.label(RichText::new(err).size(12.5).color(RED));
+                                    ui.label(RichText::new(err).size(12.0).color(col_vermilion_deep()));
                                 });
                             ui.add_space(12.0);
                             if ui.add(ghost_button("Закрыть")).clicked() {
@@ -6152,9 +7276,8 @@ impl FileGuardApp {
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new("Редактирование правила защиты")
-                                    .size(19.0)
-                                    .strong()
-                                    .color(TEXT),
+                                    .font(display_font(20.0))
+                                    .color(col_ink()),
                             );
                             ui.add_space(14.0);
                             ui.horizontal(|ui| {
@@ -6162,7 +7285,7 @@ impl FileGuardApp {
                                 ui.label(
                                     RichText::new("Ожидание службы FileGuard…")
                                         .size(13.0)
-                                        .color(MUTED),
+                                        .color(col_muted()),
                                 );
                             });
                             ui.add_space(14.0);
@@ -6170,12 +7293,14 @@ impl FileGuardApp {
                                 self.close_window = true;
                             }
                         } else {
-                            ui.label(RichText::new("Окно закрывается…").size(13.0).color(MUTED));
+                            ui.label(RichText::new("Окно закрывается…").size(13.0).color(col_muted()));
                         }
                     });
             });
         if self.close_window {
             self.editor = None;
+            self.rule_edit_error = None;
+            self.rule_edit_id = None;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -6195,6 +7320,434 @@ impl FileGuardApp {
         }
     }
 
+    /// Integrated quick rule wizard: object → access level → applications →
+    /// summary, all in one window. «Запретить всем» skips the applications
+    /// step. The rule is saved only from the summary («Создать правило»),
+    /// which asks for UAC unless the window is already elevated.
+    fn wizard_body(&mut self, ui: &mut Ui, ed: &mut RuleEditor) {
+        let shield = shield_texture(&mut self.exe_icons, ui.ctx());
+        let elevated_now = is_process_elevated();
+        let is_deny_all = ed.rule.mode == FG_MODE_DENY_ALL;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            draw_logo(ui, 34.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Быстрое создание правила")
+                        .font(display_font(20.0))
+                        .color(col_ink()),
+                );
+                ui.label(
+                    RichText::new("Несколько коротких шагов — правило собирается целиком.")
+                        .size(11.5)
+                        .color(col_muted()),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Объектов: {} · Приложений: {}",
+                        ed.rule.paths.len(),
+                        ed.rule.processes.len()
+                    ))
+                    .size(11.5)
+                    .color(col_muted()),
+                );
+            });
+        });
+        ui.add_space(8.0);
+
+        // Step chips (no "Шаг N из M" caption): active, completed and upcoming.
+        let mut goto: Option<WizardStep> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for s in WizardStep::ALL {
+                if s == WizardStep::Apps && is_deny_all {
+                    continue;
+                }
+                let active = s == ed.wizard_step;
+                let done = wizard_step_done(s, ed.wizard_step, ed.rule.mode);
+                let r = wizard_chip(ui, s, active, done);
+                if done && r.on_hover_text("Вернуться к этому шагу").clicked() {
+                    goto = Some(s);
+                }
+            }
+        });
+        if let Some(s) = goto {
+            ed.wizard_step = s;
+            ed.error = None;
+        }
+        hairline(ui);
+        ui.add_space(4.0);
+
+        let footer_reserved = 104.0;
+        let scroll_h = (ui.available_height() - footer_reserved).max(120.0);
+        let mut next = false;
+        let mut back = false;
+        let mut save = false;
+        let mut cancel = false;
+
+        ScrollArea::vertical()
+            .id_salt("fg_wizard_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width() - 12.0);
+                ui.set_min_height((scroll_h - 8.0).max(40.0));
+                match ed.wizard_step {
+                    WizardStep::Target => self.wizard_step_target(ui, ed),
+                    WizardStep::Mode => wizard_step_mode(ui, ed),
+                    WizardStep::Apps => self.wizard_step_apps(ui, ed),
+                    WizardStep::Summary => wizard_step_summary(ui, ed),
+                }
+            });
+
+        if let Some(err) = ed.error.clone() {
+            ui.add_space(4.0);
+            Frame::NONE
+                .fill(col_vermilion_pale())
+                .stroke(Stroke::new(1.0, fade_color(col_vermilion(), 0.45)))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new(err).size(12.0).color(col_vermilion_deep()));
+                });
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if ui.add(ghost_button("Отмена")).clicked() {
+                cancel = true;
+            }
+            if ui
+                .add_enabled(
+                    ed.wizard_step != WizardStep::Target,
+                    ghost_button("← Назад"),
+                )
+                .clicked()
+            {
+                back = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ed.wizard_step == WizardStep::Summary {
+                    let can_save = self.snap.connected && ed.pending_op.is_none();
+                    let save_btn = if elevated_now {
+                        accent_button("Создать правило")
+                    } else {
+                        shielded_button("Создать правило", shield.as_ref(), true)
+                    };
+                    if ui
+                        .add_enabled(can_save, save_btn)
+                        .on_hover_text(if elevated_now {
+                            "Сохранить правило в службе FileGuard"
+                        } else {
+                            "Сохранить правило в службе — потребуется подтверждение UAC"
+                        })
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if !self.snap.connected {
+                        ui.label(
+                            RichText::new("Служба недоступна — сохранение невозможно")
+                                .size(12.0)
+                                .color(col_vermilion_deep()),
+                        );
+                    } else if ed.pending_op.is_some() {
+                        ui.label(RichText::new("Сохранение...").size(12.0).color(col_muted()));
+                    } else if !elevated_now {
+                        ui.label(
+                            RichText::new("Потребуется подтверждение UAC")
+                                .size(12.0)
+                                .color(col_amber()),
+                        );
+                    }
+                } else {
+                    let to_summary =
+                        wizard_next_step(ed.wizard_step, ed.rule.mode) == WizardStep::Summary;
+                    let label = if to_summary { "К итогу →" } else { "Далее →" };
+                    if ui.add(accent_button(label)).clicked() {
+                        next = true;
+                    }
+                }
+            });
+        });
+
+        if cancel {
+            self.close_window = true;
+            return;
+        }
+        if back {
+            let prev = wizard_prev_step(ed.wizard_step, ed.rule.mode);
+            if prev != ed.wizard_step {
+                ed.wizard_step = prev;
+            }
+            ed.error = None;
+        }
+        if next {
+            if ed.wizard_step == WizardStep::Target && ed.rule.paths.is_empty() {
+                ed.error =
+                    Some("Добавьте хотя бы один защищаемый путь — файл, папку или диск".into());
+            } else {
+                ed.wizard_step = wizard_next_step(ed.wizard_step, ed.rule.mode);
+                ed.error = None;
+            }
+        }
+        if save {
+            if ed.rule.name.trim().is_empty() {
+                if let Some(p) = ed.rule.paths.first() {
+                    ed.rule.name = default_rule_name_for(&p.path);
+                }
+                if ed.rule.name.trim().is_empty() {
+                    ed.rule.name = "Правило защиты".to_string();
+                }
+            }
+            self.editor_save(ed);
+        }
+    }
+
+    /// Wizard step 1: what to protect — files, folders, a whole disk or a
+    /// manually typed path.
+    fn wizard_step_target(&mut self, ui: &mut Ui, ed: &mut RuleEditor) {
+        ui.label(RichText::new("Что защитить?").size(14.0).strong().color(col_text()));
+        ui.label(
+            RichText::new("Выберите файл, папку или целый диск. Можно защитить сразу несколько объектов.")
+                .size(11.5)
+                .color(col_muted()),
+        );
+        ui.add_space(8.0);
+        if ed.rule.paths.is_empty() {
+            Frame::NONE
+                .fill(col_amber_pale())
+                .stroke(Stroke::new(1.0, fade_color(col_amber(), 0.45)))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Пока ничего не выбрано — добавьте хотя бы один файл, папку или диск.")
+                            .size(12.0)
+                            .color(col_amber()),
+                    );
+                });
+            ui.add_space(6.0);
+        }
+        let editor_paths = ed.rule.paths.clone();
+        let mut remove_path: Option<usize> = None;
+        for (i, p) in editor_paths.iter().enumerate() {
+            let (kfg, kbg) = kind_color(&p.kind);
+            Frame::NONE
+                .fill(col_panel())
+                .stroke(Stroke::new(1.0, col_border()))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        badge(ui, kind_name(&p.kind), kfg, kbg);
+                        let w = (ui.available_width() - 78.0).max(80.0);
+                        let r = ui.add_sized(
+                            [w, 18.0],
+                            egui::Label::new(RichText::new(&p.path).size(12.5).color(col_text()))
+                                .truncate(),
+                        );
+                        let _ = r.on_hover_text(&p.path);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Удалить").clicked() {
+                                remove_path = Some(i);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(i) = remove_path {
+            ed.rule.paths.remove(i);
+            editor_prune_exceptions(ed);
+            ed.error = None;
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(ghost_button("Выбрать файлы...")).clicked() {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title("Выберите один или несколько файлов для защиты")
+                    .pick_files()
+                {
+                    let mut errs = Vec::new();
+                    for p in paths {
+                        if !editor_add_path(ed, &p.to_string_lossy(), "file") {
+                            if let Some(e) = ed.error.take() {
+                                errs.push(e);
+                            }
+                        }
+                    }
+                    if !errs.is_empty() {
+                        ed.error = Some(errs.join("; "));
+                    }
+                }
+            }
+            if ui.add(ghost_button("Выбрать папку...")).clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_title("Выберите папку для защиты")
+                    .pick_folder()
+                {
+                    editor_add_path(ed, &p.to_string_lossy(), "folder");
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Целый диск:").size(12.5).color(col_muted()));
+            for d in drives() {
+                if ui.add(ghost_button(&d)).clicked() {
+                    editor_add_path(ed, &d, "disk");
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("wizard_manual_kind")
+                .width(92.0)
+                .selected_text(kind_name(&ed.manual_kind))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut ed.manual_kind, "file".to_string(), "Файл");
+                    ui.selectable_value(&mut ed.manual_kind, "folder".to_string(), "Папка");
+                    ui.selectable_value(&mut ed.manual_kind, "disk".to_string(), "Диск");
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut ed.manual_path)
+                    .hint_text("C:\\Папка, C:\\file.txt или E:\\")
+                    .desired_width(300.0),
+            );
+            if ui.button("Добавить путь").clicked() {
+                let raw = ed.manual_path.clone();
+                let kind = ed.manual_kind.clone();
+                if editor_add_path(ed, &raw, &kind) {
+                    ed.manual_path.clear();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut ed.rule.recursive,
+            "Рекурсивно (папка и всё вложенное)",
+        );
+    }
+
+    /// Wizard step 3: applications for the chosen access level. Not shown for
+    /// «Запретить всем» (that step is skipped straight to the summary).
+    fn wizard_step_apps(&mut self, ui: &mut Ui, ed: &mut RuleEditor) {
+        let (title, hint) = match ed.rule.mode {
+            FG_MODE_ALLOW_LISTED | FG_MODE_TRUSTED_ONLY => (
+                "Каким приложениям разрешить доступ?",
+                "Добавьте приложения, которым можно работать с объектами правила. Остальным доступ будет запрещён.",
+            ),
+            FG_MODE_DENY_LISTED => (
+                "Каким приложениям запретить доступ?",
+                "Добавьте приложения, которым нельзя работать с объектами правила. Всем остальным доступ будет разрешён.",
+            ),
+            _ => (
+                "Приложения без запроса",
+                "Приложения из списка работают без вопросов; для остальных появится запрос с кнопкой «Разрешить».",
+            ),
+        };
+        ui.label(RichText::new(title).size(14.0).strong().color(col_text()));
+        ui.label(RichText::new(hint).size(11.5).color(col_muted()));
+        ui.add_space(8.0);
+        let (access, afg, abg) = process_access_right(ed.rule.mode);
+        let procs = ed.rule.processes.clone();
+        if procs.is_empty() {
+            Frame::NONE
+                .fill(col_panel())
+                .stroke(Stroke::new(1.0, col_border()))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Список пуст — можно добавить приложения ниже или сразу перейти к итогу.")
+                            .size(12.0)
+                            .color(col_muted()),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+        let mut remove_proc: Option<usize> = None;
+        for (i, p) in procs.iter().enumerate() {
+            Frame::NONE
+                .fill(col_panel())
+                .stroke(Stroke::new(1.0, col_border()))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        draw_exe_icon(
+                            ui,
+                            &mut self.exe_icons,
+                            &resolve_process_icon_path(p),
+                            20.0,
+                        );
+                        let w = (ui.available_width() - 160.0).max(80.0);
+                        let r = ui.add_sized(
+                            [w, 18.0],
+                            egui::Label::new(RichText::new(p).size(12.5).color(col_text()))
+                                .truncate(),
+                        );
+                        let _ = r.on_hover_text(p);
+                        badge(ui, access, afg, abg);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Убрать").clicked() {
+                                remove_proc = Some(i);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(i) = remove_proc {
+            ed.rule.processes.remove(i);
+            ed.error = None;
+        }
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut ed.new_process)
+                    .hint_text("cmd.exe или C:\\Program Files\\App\\app.exe")
+                    .desired_width(300.0),
+            );
+            if ui.button("Добавить приложение").clicked() {
+                let raw = ed.new_process.clone();
+                if editor_add_process(ed, &raw) {
+                    ed.new_process.clear();
+                }
+            }
+            if ui.add(ghost_button("Выбрать программы...")).clicked() {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title("Выберите одно или несколько приложений (.exe)")
+                    .add_filter("Приложения", &["exe"])
+                    .pick_files()
+                {
+                    let mut errs = Vec::new();
+                    for p in paths {
+                        if !editor_add_process(ed, &p.to_string_lossy()) {
+                            if let Some(e) = ed.error.take() {
+                                errs.push(e);
+                            }
+                        }
+                    }
+                    if errs.is_empty() {
+                        ed.error = None;
+                    } else {
+                        ed.error = Some(errs.join("; "));
+                    }
+                }
+            }
+        });
+    }
+
     fn show_delete_confirm(&mut self, ctx: &egui::Context) {
         let Some(rule) = self.delete_confirm.clone() else {
             return;
@@ -6205,29 +7758,35 @@ impl FileGuardApp {
         let modal = egui::Modal::new(egui::Id::unique("fg_delete_confirm"))
             .frame(
                 Frame::NONE
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0, RED))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(20)),
+                    .fill(col_card())
+                    .stroke(Stroke::new(1.0, col_edge()))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
                 ui.set_width(480.0);
-                ui.label(RichText::new("Удалить правило защиты?").size(18.0).strong().color(TEXT));
+                ui.label(
+                    RichText::new("Удалить правило защиты?")
+                        .font(display_font(17.5))
+                        .color(col_ink()),
+                );
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!(
                         "Правило #{} «{}» будет удалено. Объекты перестанут быть защищёнными, если на них не действуют другие правила.",
                         rule.id, rule.name
                     ))
-                    .size(13.0)
-                    .color(MUTED),
+                    .size(12.5)
+                    .color(col_text()),
                 );
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("Объекты: {}", rule.paths.iter().map(|p| p.path.clone()).collect::<Vec<_>>().join("; ")))
-                        .size(12.0)
-                        .color(MUTED),
+                        .font(mono_font(10.5))
+                        .color(col_muted()),
                 );
-                ui.add_space(14.0);
+                hairline(ui);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.add_enabled(can_delete, danger_button("Удалить правило")).clicked() {
                         confirm = true;
@@ -6275,6 +7834,7 @@ fn new_rule_editor(kind: EditorKind, initial: Option<(String, String)>) -> RuleE
         kind,
         rule,
         tab: EditorTab::General,
+        wizard_step: WizardStep::Target,
         new_process: String::new(),
         manual_path: String::new(),
         manual_kind: "folder".to_string(),
@@ -6283,12 +7843,248 @@ fn new_rule_editor(kind: EditorKind, initial: Option<(String, String)>) -> RuleE
         new_grant_process: String::new(),
         error: None,
         pending_op: None,
+        elevated: None,
     }
 }
 
+/// Mode chooser shared by the «Основное» tab and the quick wizard: one card
+/// per mode answering in plain words who is allowed and who is blocked.
+/// `salt` keeps widget ids distinct where the same cards appear twice.
+fn editor_mode_cards(ui: &mut Ui, ed: &mut RuleEditor, salt: &str) {
+    for m in EDITOR_MODES {
+        let selected = ed.rule.mode == m;
+        let (mfg, mbg) = mode_color(m);
+        let inner = Frame::NONE
+            .fill(if selected { col_panel() } else { col_card() })
+            .stroke(Stroke::new(
+                if selected { 1.5 } else { 1.0 },
+                if selected { mfg } else { col_border() },
+            ))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let _ = ui.radio(selected, "");
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(mode_name(m))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(col_ink()),
+                            );
+                            badge(ui, mode_tag(m), mfg, mbg);
+                        });
+                        ui.label(
+                            RichText::new(mode_description(m))
+                                .size(11.5)
+                                .color(col_muted()),
+                        );
+                    });
+                });
+            });
+        let resp = ui.interact(
+            inner.response.rect,
+            ui.scope_id().with((salt, m)),
+            egui::Sense::click(),
+        );
+        if resp.clicked() {
+            ed.rule.mode = m;
+            ed.error = None;
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        ui.add_space(4.0);
+    }
+}
+
+/// True when `step` lies before `current` on the wizard path for `mode`.
+fn wizard_step_done(step: WizardStep, current: WizardStep, mode: u32) -> bool {
+    let mut s = WizardStep::Target;
+    loop {
+        if s == current || s == WizardStep::Summary {
+            return false;
+        }
+        if s == step {
+            return true;
+        }
+        s = wizard_next_step(s, mode);
+    }
+}
+
+/// Compact step chip of the wizard strip (number + title, no "Шаг N из M").
+fn wizard_chip(ui: &mut Ui, step: WizardStep, active: bool, done: bool) -> egui::Response {
+    let (fg, bg, stroke) = if active {
+        (col_on_gold(), col_gold(), col_gold_deep())
+    } else if done {
+        (col_patina_deep(), col_patina_pale(), col_border())
+    } else {
+        (col_muted(), col_panel(), col_border())
+    };
+    ui.add(
+        egui::Button::new(
+            RichText::new(format!("{}  {}", step.number(), step.title()))
+                .size(12.0)
+                .color(fg),
+        )
+        .fill(bg)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(3)),
+    )
+}
+
+/// Wizard step 2: access level — the same plain-language cards as the
+/// «Основное» tab of the full editor.
+fn wizard_step_mode(ui: &mut Ui, ed: &mut RuleEditor) {
+    ui.label(RichText::new("Кому разрешить доступ?").size(14.0).strong().color(col_text()));
+    ui.label(
+        RichText::new("Выберите уровень доступа к выбранным объектам — остальное FileGuard настроит сам.")
+            .size(11.5)
+            .color(col_muted()),
+    );
+    ui.add_space(6.0);
+    editor_mode_cards(ui, ed, "wizard_mode_card");
+    ui.add_space(4.0);
+    if ed.rule.mode == FG_MODE_DENY_ALL {
+        Frame::NONE
+            .fill(col_gold_pale())
+            .stroke(Stroke::new(1.0, fade_color(col_gold_deep(), 0.35)))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("«Запретить всем»: доступ закрыт для всех приложений, поэтому шаг с приложениями не нужен — сразу перейдём к итогу.")
+                        .size(12.0)
+                        .color(col_ink()),
+                );
+            });
+    }
+}
+
+/// Wizard step 4: short summary of everything that will be saved plus the
+/// rule name and the UAC note. The actual save is triggered by the footer
+/// button «Создать правило».
+fn wizard_step_summary(ui: &mut Ui, ed: &mut RuleEditor) {
+    ui.label(RichText::new("Итог").size(14.0).strong().color(col_text()));
+    ui.label(
+        RichText::new("Проверьте правило перед сохранением — название можно изменить.")
+            .size(11.5)
+            .color(col_muted()),
+    );
+    ui.add_space(8.0);
+
+    ui.label(RichText::new("Название правила").size(12.5).color(col_muted()));
+    ui.add(
+        egui::TextEdit::singleline(&mut ed.rule.name)
+            .hint_text("например, «Секретные документы»")
+            .desired_width(f32::INFINITY),
+    );
+    ui.add_space(8.0);
+
+    Frame::NONE
+        .fill(col_panel())
+        .stroke(Stroke::new(1.0, col_border()))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            ui.label(RichText::new("Объекты").size(12.0).strong().color(col_muted()));
+            for p in &ed.rule.paths {
+                let (kfg, kbg) = kind_color(&p.kind);
+                ui.horizontal(|ui| {
+                    badge(ui, kind_name(&p.kind), kfg, kbg);
+                    let r = ui.add(
+                        egui::Label::new(RichText::new(&p.path).size(12.5).color(col_text()))
+                            .truncate(),
+                    );
+                    let _ = r.on_hover_text(&p.path);
+                });
+            }
+            ui.add_space(8.0);
+
+            let (mfg, mbg) = mode_color(ed.rule.mode);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Уровень доступа:").size(12.0).strong().color(col_muted()));
+                ui.label(RichText::new(mode_name(ed.rule.mode)).size(12.5).strong().color(col_text()));
+                badge(ui, mode_tag(ed.rule.mode), mfg, mbg);
+            });
+            ui.label(
+                RichText::new(mode_description(ed.rule.mode))
+                    .size(11.5)
+                    .color(col_muted()),
+            );
+            ui.add_space(8.0);
+
+            ui.label(RichText::new("Приложения").size(12.0).strong().color(col_muted()));
+            if ed.rule.mode == FG_MODE_DENY_ALL {
+                ui.label(
+                    RichText::new("Не требуются — доступ запрещён всем приложениям.")
+                        .size(12.0)
+                        .color(col_text()),
+                );
+            } else if ed.rule.processes.is_empty() {
+                let empty_note = match ed.rule.mode {
+                    FG_MODE_ALLOW_LISTED | FG_MODE_TRUSTED_ONLY => {
+                        "Список пуст — доступ запрещён всем приложениям."
+                    }
+                    FG_MODE_DENY_LISTED => "Список пуст — доступ разрешён всем приложениям.",
+                    _ => "Список пуст — доступ только по запросу.",
+                };
+                ui.label(RichText::new(empty_note).size(12.0).color(col_text()));
+            } else {
+                let (access, afg, abg) = process_access_right(ed.rule.mode);
+                ui.horizontal_wrapped(|ui| {
+                    for p in &ed.rule.processes {
+                        badge(ui, p, afg, abg);
+                    }
+                });
+                ui.label(
+                    RichText::new(format!("Примечание: {}", access.to_lowercase()))
+                        .size(11.0)
+                        .color(col_faint()),
+                );
+            }
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Операции:").size(12.0).strong().color(col_muted()));
+                ui.label(
+                    RichText::new(access_mask_names(ed.rule.access_mask))
+                        .size(12.0)
+                        .color(col_text()),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Вложенность:").size(12.0).strong().color(col_muted()));
+                ui.label(
+                    RichText::new(if ed.rule.recursive {
+                        "рекурсивно — папка и всё вложенное"
+                    } else {
+                        "без вложенности — только указанные объекты"
+                    })
+                    .size(12.0)
+                    .color(col_text()),
+                );
+            });
+        });
+}
+
 /// Builds a rule editor for an existing rule loaded from a snapshot.
-fn rule_editor_for_existing(rule: Rule) -> RuleEditor {
+/// Legacy «Только доверенные» (mode 5) is shown as the equivalent
+/// «Разрешить только приложениям из списка», and a legacy READ-only mask
+/// gains directory listing (READ now covers listing in the driver).
+fn rule_editor_for_existing(mut rule: Rule) -> RuleEditor {
     let mut ed = new_rule_editor(EditorKind::Edit(rule.id), None);
+    if rule.mode == FG_MODE_TRUSTED_ONLY {
+        rule.mode = FG_MODE_ALLOW_LISTED;
+    }
+    if rule.access_mask & FG_ACCESS_READ != 0 {
+        rule.access_mask |= FG_ACCESS_LIST_DIR;
+    }
     ed.rule = rule;
     ed
 }
@@ -6422,11 +8218,11 @@ fn editor_add_grant_process(ed: &mut RuleEditor, raw: &str) -> bool {
         .iter()
         .any(|p| editor_proc_overlap(p, &proc))
     {
-        ed.error = Some(format!("Приложение «{proc}» уже выбрано для профиля"));
+        ed.error = Some(format!("Приложение «{proc}» уже выбрано для исключения"));
         return false;
     }
     if ed.grant_processes.len() >= 16 {
-        ed.error = Some("В профиле допустимо не более 16 приложений за раз".into());
+        ed.error = Some("В исключении допустимо не более 16 приложений за раз".into());
         return false;
     }
     ed.grant_processes.push(proc);
@@ -6434,9 +8230,9 @@ fn editor_add_grant_process(ed: &mut RuleEditor, raw: &str) -> bool {
     true
 }
 
-/// Adds an application to the edited rule's process list. In «Запретить всем»
-/// mode a successful add automatically switches the rule to
-/// «Разрешить только перечисленным» so the added application takes effect.
+/// Adds an application to the edited rule's main process list. The mode is
+/// never switched implicitly: in «Запретить всем» the main list is not shown
+/// and per-application access is granted through exceptions instead.
 fn editor_add_process(ed: &mut RuleEditor, raw: &str) -> bool {
     let p = raw.trim().trim_matches('"').to_string();
     if p.is_empty() {
@@ -6444,17 +8240,18 @@ fn editor_add_process(ed: &mut RuleEditor, raw: &str) -> bool {
         return false;
     }
     if ed.rule.processes.len() >= 16 {
-        ed.error = Some("В списке приложения не может быть больше 16 записей".into());
+        ed.error = Some("В основном списке может быть не больше 16 приложений".into());
         return false;
     }
-    if ed.rule.processes.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+    if ed.rule
+        .processes
+        .iter()
+        .any(|x| editor_proc_overlap(x, &p))
+    {
         ed.error = Some("Такое приложение уже есть в списке".into());
         return false;
     }
     ed.rule.processes.push(p);
-    if ed.rule.mode == FG_MODE_DENY_ALL {
-        ed.rule.mode = FG_MODE_ALLOW_LISTED;
-    }
     ed.error = None;
     true
 }
@@ -6462,19 +8259,13 @@ fn editor_add_process(ed: &mut RuleEditor, raw: &str) -> bool {
 /// Adds the cross product of the selected protected objects and selected
 /// applications as per-object rule exceptions.
 fn editor_add_profile(ed: &mut RuleEditor) -> bool {
-    if ed.rule.mode == FG_MODE_DENY_ALL {
-        ed.error = Some(
-            "Правило «Запретить всем» не поддерживает исключения: измените режим доступа".into(),
-        );
-        return false;
-    }
     editor_prune_exceptions(ed);
     if ed.grant_paths.is_empty() {
-        ed.error = Some("Отметьте хотя бы один защищаемый объект для профиля".into());
+        ed.error = Some("Отметьте хотя бы один защищаемый объект для исключения".into());
         return false;
     }
     if ed.grant_processes.is_empty() {
-        ed.error = Some("Добавьте хотя бы одно приложение для профиля".into());
+        ed.error = Some("Добавьте хотя бы одно приложение для исключения".into());
         return false;
     }
     let mut additions: Vec<RuleException> = Vec::new();
@@ -6509,7 +8300,7 @@ fn editor_add_profile(ed: &mut RuleEditor) -> bool {
         return false;
     }
     if additions.is_empty() {
-        ed.error = Some("Такие профили доступа уже добавлены".into());
+        ed.error = Some("Такие исключения уже добавлены".into());
         return false;
     }
     ed.rule.exceptions.extend(additions);
@@ -6549,6 +8340,13 @@ fn setup_fonts(ctx: &egui::Context) {
             ],
         ),
         (
+            "bahnschrift",
+            [
+                "C:\\Windows\\Fonts\\bahnschrift.ttf",
+                "C:\\Windows\\Fonts\\segoeuib.ttf",
+            ],
+        ),
+        (
             "seguisym",
             [
                 "C:\\Windows\\Fonts\\seguisym.ttf",
@@ -6582,6 +8380,30 @@ fn setup_fonts(ctx: &egui::Context) {
     if fonts.font_data.contains_key("consola") {
         mono.insert(0, "consola".to_string());
     }
+    if fonts.font_data.contains_key("seguisym") {
+        mono.push("seguisym".to_string());
+    }
+    // Display face (Bahnschrift, the DIN-like "instrument" voice of the Paper
+    // Ledger design) for page titles, KPI numbers and card headings. Falls
+    // back to the proportional stack when Bahnschrift is not installed, so
+    // `display_font()` never resolves to an empty family.
+    let prop_list = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut display: Vec<String> = Vec::new();
+    if fonts.font_data.contains_key("bahnschrift") {
+        display.push("bahnschrift".to_string());
+    }
+    for f in prop_list {
+        if !display.contains(&f) {
+            display.push(f);
+        }
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("display".into()), display);
     ctx.set_fonts(fonts);
 }
 
@@ -6589,7 +8411,7 @@ fn setup_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         style.animation_time = 0.12;
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(11.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.window_margin = Margin::same(0);
         style.spacing.scroll.bar_width = 8.0;
         style.spacing.scroll.bar_inner_margin = 3.0;
@@ -6599,56 +8421,67 @@ fn setup_style(ctx: &egui::Context) {
         // Solid bars take their handle colour from the widget backgrounds
         // (instead of the near-white foreground used by floating bars).
         style.spacing.scroll.foreground_color = false;
-        style.visuals = egui::Visuals::dark();
+        // Paper Ledger: light paper on Windows light mode, mirrored dark paper
+        // on Windows dark mode. Base the derived visuals (shadows, disabled
+        // alpha, text colours) on the matching egui preset, then override the
+        // palette from `theme`.
+        style.visuals = if theme::is_dark() {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
         let v = &mut style.visuals;
-        v.panel_fill = BG;
-        v.window_fill = PANEL;
-        v.window_stroke = Stroke::new(1.0, BORDER);
-        v.window_corner_radius = CornerRadius::same(12);
-        v.extreme_bg_color = Color32::from_rgb(11, 15, 23);
-        v.faint_bg_color = Color32::from_rgb(21, 29, 43);
-        v.override_text_color = Some(TEXT);
-        v.selection.bg_fill = Color32::from_rgb(37, 78, 145);
-        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(147, 197, 253));
-        v.hyperlink_color = CYAN;
-        v.widgets.noninteractive.bg_fill = CARD;
-        v.widgets.noninteractive.weak_bg_fill = CARD;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-        v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(35, 46, 66);
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 46, 66);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(55, 72, 100));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-        v.widgets.inactive.corner_radius = CornerRadius::same(7);
+        v.panel_fill = col_bg();
+        v.window_fill = col_card();
+        v.window_stroke = Stroke::new(1.0, col_edge());
+        v.window_corner_radius = CornerRadius::same(8);
+        v.menu_corner_radius = CornerRadius::same(4);
+        v.extreme_bg_color = col_input();
+        v.faint_bg_color = col_deep();
+        v.override_text_color = Some(col_text());
+        v.selection.bg_fill = col_selection_bg();
+        v.selection.stroke = Stroke::new(1.0, col_selection_stroke());
+        v.hyperlink_color = col_patina_deep();
+        v.widgets.noninteractive.bg_fill = col_card();
+        v.widgets.noninteractive.weak_bg_fill = col_card();
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, col_border());
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, col_text());
+        v.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+        v.widgets.inactive.bg_fill = col_deep();
+        v.widgets.inactive.weak_bg_fill = col_deep();
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, col_border_strong());
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, col_ink());
+        v.widgets.inactive.corner_radius = CornerRadius::same(3);
         v.widgets.inactive.expansion = 0.0;
-        v.widgets.hovered.bg_fill = Color32::from_rgb(46, 62, 89);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(46, 62, 89);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(96, 130, 180));
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-        v.widgets.hovered.corner_radius = CornerRadius::same(7);
+        v.widgets.hovered.bg_fill = col_hover();
+        v.widgets.hovered.weak_bg_fill = col_hover();
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, col_edge());
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, col_ink());
+        v.widgets.hovered.corner_radius = CornerRadius::same(3);
         v.widgets.hovered.expansion = 0.0;
-        v.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
-        v.widgets.active.weak_bg_fill = Color32::from_rgb(59, 130, 246);
-        v.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(147, 197, 253));
-        v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-        v.widgets.active.corner_radius = CornerRadius::same(7);
+        v.widgets.active.bg_fill = col_active();
+        v.widgets.active.weak_bg_fill = col_active();
+        v.widgets.active.bg_stroke = Stroke::new(1.0, col_gold_deep());
+        v.widgets.active.fg_stroke = Stroke::new(1.0, col_ink());
+        v.widgets.active.corner_radius = CornerRadius::same(3);
         v.widgets.active.expansion = 0.0;
-        v.widgets.open.bg_fill = Color32::from_rgb(46, 62, 89);
-        v.widgets.open.weak_bg_fill = Color32::from_rgb(46, 62, 89);
-        v.widgets.open.corner_radius = CornerRadius::same(7);
+        v.widgets.open.bg_fill = col_hover();
+        v.widgets.open.weak_bg_fill = col_hover();
+        v.widgets.open.bg_stroke = Stroke::new(1.0, col_border_strong());
+        v.widgets.open.fg_stroke = Stroke::new(1.0, col_ink());
+        v.widgets.open.corner_radius = CornerRadius::same(3);
         v.widgets.open.expansion = 0.0;
 
         style.text_styles.insert(
             TextStyle::Heading,
-            FontId::new(22.0, FontFamily::Proportional),
+            FontId::new(22.0, FontFamily::Name("display".into())),
         );
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
         style.text_styles.insert(
             TextStyle::Button,
-            FontId::new(13.0, FontFamily::Proportional),
+            FontId::new(12.5, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Small,
@@ -6656,7 +8489,7 @@ fn setup_style(ctx: &egui::Context) {
         );
         style.text_styles.insert(
             TextStyle::Monospace,
-            FontId::new(12.0, FontFamily::Monospace),
+            FontId::new(11.5, FontFamily::Monospace),
         );
     });
 }
@@ -6705,11 +8538,16 @@ impl eframe::App for FileGuardApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.hidden_paint.on_ui();
         let ctx = ui.ctx().clone();
+        // Follow the Windows light/dark app setting live, in every window mode.
+        self.sync_theme(&ctx);
 
-        // The separate elevated rule-editor window renders only the rule
-        // form (or the waiting/error state) inside a native title bar; it has
-        // no tray icon, no notifications and closes with its X button.
-        if self.window_mode == WindowMode::RuleEditor {
+        // The separate rule-editor and quick-wizard windows render only their
+        // own form (or the waiting/error state) inside a native title bar; they
+        // have no tray icon, no notifications and close with their X button.
+        if matches!(
+            self.window_mode,
+            WindowMode::RuleEditor | WindowMode::RuleWizard
+        ) {
             self.rule_editor_root(ui);
             return;
         }
@@ -6719,6 +8557,11 @@ impl eframe::App for FileGuardApp {
         // window and closes normally via its title-bar X button.
         if self.window_mode == WindowMode::Settings {
             self.settings_root(ui);
+            if self.close_window {
+                // "Отмена" (or a successful save) closes the separate window.
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
             if ctx.input(|i| i.viewport().visible()).unwrap_or(true) {
                 ctx.request_repaint_after(Duration::from_millis(350));
             }
@@ -6766,7 +8609,6 @@ impl eframe::App for FileGuardApp {
         self.central(ui);
         let ctx = ui.ctx().clone();
         self.show_notification_window(&ctx);
-        self.show_add_chooser(&ctx);
         self.show_delete_confirm(&ctx);
 
         // Background worker sends new snapshots; repaint periodically even
@@ -6796,15 +8638,86 @@ fn app_icon() -> std::sync::Arc<egui::IconData> {
     })
 }
 
+/// Native error box for helper processes that never create a window.
+fn show_message_box(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the
+    // call; a null owner window is allowed for a modal message box.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let rule_editor_mode = is_rule_editor_launch(&args);
-    let rule_launch = if rule_editor_mode {
+
+    // Elevated helper of the settings window: `--apply-settings <0|1> <days>`.
+    // The non-elevated settings window starts this copy through UAC when the
+    // user clicks "Сохранить"; it sends the new settings to the service and
+    // exits without creating a window.
+    if let Some((enabled, days)) = parse_apply_settings(&args) {
+        let cmd = Command::UpdateSettings {
+            op: 1,
+            settings: Settings {
+                protection_enabled: enabled,
+                retention_days: days.clamp(1, 3650),
+            },
+        };
+        if let Err(e) = ipc::execute_sync(cmd) {
+            show_message_box(
+                "FileGuard — Настройки",
+                &format!("Не удалось сохранить настройки: {e}"),
+            );
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // Elevated helper of the rule editor / quick wizard: `--apply-rule
+    // <request.json> <result-file>`. The non-elevated window starts this copy
+    // through UAC when the user clicks «Создать правило» / «Сохранить
+    // изменения»; the helper applies the rule, writes `ok` or `err:<message>`
+    // to the result file and exits without creating a window (the window shows
+    // the error inline, so no extra message box on the normal failure path).
+    if let Some((request, result)) = parse_apply_rule(&args) {
+        let outcome = apply_rule_from_file(&request);
+        let _ = std::fs::remove_file(&request);
+        let text = match &outcome {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("err:{e}"),
+        };
+        let wrote = std::fs::write(&result, &text).is_ok();
+        if let Err(e) = outcome {
+            if !wrote {
+                show_message_box(
+                    "FileGuard — Правило защиты",
+                    &format!("Не удалось сохранить правило: {e}"),
+                );
+            }
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let rule_wizard_mode = is_rule_wizard_launch(&args);
+    let rule_editor_mode = !rule_wizard_mode && is_rule_editor_launch(&args);
+    let rule_launch = if rule_wizard_mode {
+        parse_rule_wizard_launch(&args)
+    } else if rule_editor_mode {
         parse_rule_editor_launch(&args)
     } else {
         None
     };
-    let window_mode = if rule_editor_mode {
+    let window_mode = if rule_wizard_mode {
+        WindowMode::RuleWizard
+    } else if rule_editor_mode {
         WindowMode::RuleEditor
     } else if is_settings_launch(&args) {
         WindowMode::Settings
@@ -6820,6 +8733,7 @@ fn main() -> eframe::Result {
     let instance = match window_mode {
         WindowMode::Settings => acquire_settings_instance(),
         WindowMode::RuleEditor => acquire_rule_editor_instance(),
+        WindowMode::RuleWizard => acquire_rule_wizard_instance(),
         WindowMode::Main => acquire_single_instance(),
     };
     let Some(_instance_mutex) = instance else {
@@ -6836,7 +8750,7 @@ fn main() -> eframe::Result {
     let options = match window_mode {
         WindowMode::Settings => eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_title("FileGuard — Настройки (администратор)")
+                .with_title("FileGuard — Настройки")
                 .with_app_id("FileGuardSettings")
                 .with_icon(app_icon())
                 .with_inner_size([840.0, 680.0])
@@ -6850,15 +8764,30 @@ fn main() -> eframe::Result {
         },
         WindowMode::RuleEditor => eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_title("FileGuard — Правило защиты (администратор)")
+                .with_title("FileGuard — Правило защиты")
                 .with_app_id("FileGuardRuleEditor")
                 .with_icon(app_icon())
                 .with_inner_size([860.0, 720.0])
                 .with_min_inner_size([740.0, 600.0])
                 .with_visible(true)
                 // Native title bar: the rule editor is a normal separate
-                // administrator window, closed with its X button or after a
-                // successful save.
+                // window (opened without elevation, UAC only on save), closed
+                // with its X button or after a successful save.
+                .with_decorations(true)
+                .with_resizable(true),
+            ..Default::default()
+        },
+        WindowMode::RuleWizard => eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("FileGuard — Быстрое создание правила")
+                .with_app_id("FileGuardRuleWizard")
+                .with_icon(app_icon())
+                .with_inner_size([780.0, 600.0])
+                .with_min_inner_size([660.0, 520.0])
+                .with_visible(true)
+                // Native title bar: the quick wizard is a normal separate
+                // window (opened without elevation, UAC only on «Создать
+                // правило»), closed with its X button or after saving.
                 .with_decorations(true)
                 .with_resizable(true),
             ..Default::default()
@@ -6886,6 +8815,7 @@ fn main() -> eframe::Result {
     let app_name = match window_mode {
         WindowMode::Settings => "FileGuardSettings",
         WindowMode::RuleEditor => "FileGuardRuleEditor",
+        WindowMode::RuleWizard => "FileGuardRuleWizard",
         WindowMode::Main => "FileGuard",
     };
     eframe::run_native(
@@ -7054,10 +8984,20 @@ mod launch_tests {
         let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", None, true);
         assert!(!allow);
         assert!(!deny);
-        let (allow, deny, _, _) =
+        // «Запретить всем» can be relaxed for one application through a
+        // per-object exception, so a managing client gets «Разрешить» but
+        // never «В чёрный список».
+        let (allow, deny, allow_tip, deny_tip) =
             notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_DENY_ALL), false);
+        assert!(allow);
+        assert!(!deny);
+        assert!(allow_tip.is_empty());
+        assert!(!deny_tip.is_empty());
+        let (allow, deny, allow_tip, _) =
+            notif_button_flags(false, true, "cmd.exe", Some(FG_MODE_DENY_ALL), false);
         assert!(!allow);
         assert!(!deny);
+        assert!(allow_tip.contains("администратора"));
     }
 
     #[test]
@@ -7075,8 +9015,16 @@ mod launch_tests {
         for t in SettingsTab::ALL {
             assert!(!t.hint().is_empty());
         }
-        assert_eq!(EditorTab::ALL.len(), 4);
-        assert_eq!(EditorTab::ALL[3].title(), "Профили доступа");
+        assert_eq!(EditorTab::ALL.len(), 3);
+        assert_eq!(EditorTab::ALL[0].title(), "Основное");
+        assert_eq!(EditorTab::ALL[1].title(), "Защищаемые объекты");
+        assert_eq!(EditorTab::ALL[2].title(), "Приложения и исключения");
+        assert_eq!(EDITOR_MODES.len(), 4);
+        for m in EDITOR_MODES {
+            assert!(!mode_name(m).is_empty());
+            assert!(!mode_description(m).is_empty());
+            assert!(!mode_tag(m).is_empty());
+        }
     }
 }
 
@@ -7292,11 +9240,235 @@ mod rule_launch_tests {
     }
 
     #[test]
+    fn rule_editor_for_existing_maps_legacy_mode_and_read_mask() {
+        let mut rule = Rule::default();
+        rule.id = 138;
+        rule.name = "Logs".into();
+        rule.mode = FG_MODE_TRUSTED_ONLY;
+        rule.access_mask = FG_ACCESS_READ;
+        rule.paths
+            .push(PathEntry::new(r"D:\Output\Logs".to_string(), "folder"));
+        let ed = rule_editor_for_existing(rule);
+        assert_eq!(ed.kind, EditorKind::Edit(138));
+        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert_eq!(
+            ed.rule.access_mask,
+            FG_ACCESS_READ | FG_ACCESS_LIST_DIR
+        );
+
+        // A LIST_DIR-only legacy mask is preserved as-is; other modes stay.
+        let mut rule = Rule::default();
+        rule.id = 7;
+        rule.mode = FG_MODE_DENY_LISTED;
+        rule.access_mask = FG_ACCESS_LIST_DIR;
+        let ed = rule_editor_for_existing(rule);
+        assert_eq!(ed.rule.mode, FG_MODE_DENY_LISTED);
+        assert_eq!(ed.rule.access_mask, FG_ACCESS_LIST_DIR);
+    }
+
+    #[test]
     fn window_modes_are_distinct() {
         assert_ne!(WindowMode::Main, WindowMode::RuleEditor);
         assert_ne!(WindowMode::Main, WindowMode::Settings);
         assert_ne!(WindowMode::Settings, WindowMode::RuleEditor);
+        assert_ne!(WindowMode::Main, WindowMode::RuleWizard);
+        assert_ne!(WindowMode::RuleEditor, WindowMode::RuleWizard);
+        assert_ne!(WindowMode::Settings, WindowMode::RuleWizard);
         assert_eq!(WindowMode::Main, WindowMode::Main);
+    }
+
+    #[test]
+    fn rule_wizard_launch_parses_optional_path_and_kind() {
+        assert_eq!(
+            parse_rule_wizard_launch(&args(&["--rule-wizard"])),
+            Some(RuleEditorLaunch::New { path: None })
+        );
+        assert_eq!(
+            parse_rule_wizard_launch(&args(&[
+                "--rule-wizard",
+                "--path",
+                r"C:\Secret\file.txt",
+                "--kind",
+                "FILE",
+            ])),
+            Some(RuleEditorLaunch::New {
+                path: Some((r"C:\Secret\file.txt".to_string(), "file".to_string()))
+            })
+        );
+        assert_eq!(
+            parse_rule_wizard_launch(&args(&["--rule-wizard", "--path", r"D:\"])),
+            Some(RuleEditorLaunch::New {
+                path: Some((r"D:\".to_string(), "folder".to_string()))
+            })
+        );
+        assert_eq!(parse_rule_wizard_launch(&args(&["--settings"])), None);
+        assert_eq!(parse_rule_wizard_launch(&args(&["--rule-editor"])), None);
+        assert!(is_rule_wizard_launch(&args(&["--RULE-WIZARD"])));
+        assert!(!is_rule_wizard_launch(&args(&["--rule-editor"])));
+        // The wizard flag never selects the full editor window parser.
+        assert_eq!(parse_rule_editor_launch(&args(&["--rule-wizard"])), None);
+        assert!(!is_rule_editor_launch(&args(&["--rule-wizard"])));
+    }
+
+    #[test]
+    fn rule_wizard_steps_skip_apps_for_deny_all() {
+        // «Запретить всем»: Объект → Уровень доступа → Итог.
+        assert_eq!(
+            wizard_next_step(WizardStep::Target, FG_MODE_DENY_ALL),
+            WizardStep::Mode
+        );
+        assert_eq!(
+            wizard_next_step(WizardStep::Mode, FG_MODE_DENY_ALL),
+            WizardStep::Summary
+        );
+        assert_eq!(
+            wizard_prev_step(WizardStep::Summary, FG_MODE_DENY_ALL),
+            WizardStep::Mode
+        );
+        assert_eq!(
+            wizard_prev_step(WizardStep::Mode, FG_MODE_DENY_ALL),
+            WizardStep::Target
+        );
+
+        // Остальные режимы: Объект → Уровень доступа → Приложения → Итог.
+        for mode in [FG_MODE_ALLOW_LISTED, FG_MODE_DENY_LISTED, FG_MODE_ASK] {
+            assert_eq!(
+                wizard_next_step(WizardStep::Target, mode),
+                WizardStep::Mode
+            );
+            assert_eq!(
+                wizard_next_step(WizardStep::Mode, mode),
+                WizardStep::Apps
+            );
+            assert_eq!(
+                wizard_next_step(WizardStep::Apps, mode),
+                WizardStep::Summary
+            );
+            assert_eq!(
+                wizard_prev_step(WizardStep::Summary, mode),
+                WizardStep::Apps
+            );
+            assert_eq!(wizard_prev_step(WizardStep::Apps, mode), WizardStep::Mode);
+        }
+        assert_eq!(
+            wizard_prev_step(WizardStep::Target, FG_MODE_ASK),
+            WizardStep::Target
+        );
+        assert_eq!(
+            wizard_next_step(WizardStep::Summary, FG_MODE_ALLOW_LISTED),
+            WizardStep::Summary
+        );
+    }
+
+    #[test]
+    fn wizard_step_done_marks_only_previous_steps() {
+        // На шаге «Приложения» пройдены «Объект» и «Уровень доступа».
+        assert!(wizard_step_done(
+            WizardStep::Target,
+            WizardStep::Apps,
+            FG_MODE_ALLOW_LISTED
+        ));
+        assert!(wizard_step_done(
+            WizardStep::Mode,
+            WizardStep::Apps,
+            FG_MODE_ALLOW_LISTED
+        ));
+        assert!(!wizard_step_done(
+            WizardStep::Apps,
+            WizardStep::Apps,
+            FG_MODE_ALLOW_LISTED
+        ));
+        assert!(!wizard_step_done(
+            WizardStep::Target,
+            WizardStep::Target,
+            FG_MODE_ALLOW_LISTED
+        ));
+        // На итоге с «Запретить всем» пройдены «Объект» и «Уровень доступа».
+        assert!(wizard_step_done(
+            WizardStep::Mode,
+            WizardStep::Summary,
+            FG_MODE_DENY_ALL
+        ));
+        assert!(!wizard_step_done(
+            WizardStep::Summary,
+            WizardStep::Summary,
+            FG_MODE_DENY_ALL
+        ));
+        // На итоге обычного режима пройдены все три предыдущих шага.
+        assert!(wizard_step_done(
+            WizardStep::Apps,
+            WizardStep::Summary,
+            FG_MODE_ALLOW_LISTED
+        ));
+        assert!(!wizard_step_done(
+            WizardStep::Apps,
+            WizardStep::Mode,
+            FG_MODE_ALLOW_LISTED
+        ));
+        // Подписи чипов — без «Шаг N из M».
+        assert_eq!(WizardStep::ALL.len(), 4);
+        assert_eq!(WizardStep::Target.number(), "1");
+        assert_eq!(WizardStep::Summary.title(), "Итог");
+        for s in WizardStep::ALL {
+            assert!(!s.title().contains("Шаг"));
+            assert!(!s.number().contains("из"));
+        }
+    }
+
+    #[test]
+    fn apply_rule_helper_flags_and_request_json_round_trip() {
+        assert_eq!(
+            parse_apply_rule(&args(&[
+                "--apply-rule",
+                r"C:\Temp\req.json",
+                r"C:\Temp\res.txt"
+            ])),
+            Some((r"C:\Temp\req.json".to_string(), r"C:\Temp\res.txt".to_string()))
+        );
+        assert_eq!(
+            parse_apply_rule(&args(&["--APPLY-RULE", "a.json", "b.res"])),
+            Some(("a.json".to_string(), "b.res".to_string()))
+        );
+        assert_eq!(parse_apply_rule(&args(&["--apply-rule", "a.json"])), None);
+        assert_eq!(parse_apply_rule(&args(&["--rule-editor"])), None);
+
+        let mut rule = Rule::default();
+        rule.name = "Секретные документы".into();
+        rule.mode = FG_MODE_ALLOW_LISTED;
+        rule.access_mask = FG_ACCESS_ALL;
+        rule.recursive = true;
+        rule.enabled = true;
+        rule.paths
+            .push(PathEntry::new(r"D:\Secret".to_string(), "folder"));
+        rule.processes.push("notepad.exe".to_string());
+        let req = ApplyRuleRequest {
+            update: true,
+            id: 139,
+            rule: rule.clone(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: ApplyRuleRequest = serde_json::from_str(&json).unwrap();
+        assert!(back.update);
+        assert_eq!(back.id, 139);
+        assert_eq!(back.rule, rule);
+
+        // A new-rule request written without the optional fields defaults to
+        // `update = false`, id 0.
+        let back: ApplyRuleRequest =
+            serde_json::from_str(&format!(r#"{{"rule":{}}}"#, serde_json::to_string(&rule).unwrap()))
+                .unwrap();
+        assert!(!back.update);
+        assert_eq!(back.id, 0);
+        assert_eq!(back.rule, rule);
+    }
+
+    #[test]
+    fn new_rule_editor_starts_wizard_at_target_without_elevation_state() {
+        let ed = new_rule_editor(EditorKind::New, None);
+        assert_eq!(ed.wizard_step, WizardStep::Target);
+        assert!(ed.elevated.is_none());
+        assert!(ed.pending_op.is_none());
+        assert!(ed.rule.name.is_empty());
     }
 }
 
@@ -7345,34 +9517,35 @@ mod notif_tests {
 
     #[test]
     fn visible_stack_is_limited_by_free_work_area_height() {
-        let three_rows = 304.0 + 3.0 * NOTIF_ROW_H;
-        assert_eq!(three_rows, 388.0);
-        let one_row = 304.0 + NOTIF_ROW_H;
-        assert_eq!(one_row, 332.0);
+        let three_rows = 214.0 + 3.0 * NOTIF_ROW_H;
+        assert_eq!(three_rows, 298.0);
+        let one_row = 214.0 + NOTIF_ROW_H;
+        assert_eq!(one_row, 242.0);
         // 1080p at 125%: 816 pt work area minus two 14 pt margins = 788 pt.
-        // Two 3-row cards (388 + 10 + 388 = 786) fit; a third does not and
-        // stays in the queue instead of being drawn off-screen.
+        // Two 3-row cards (298 + 10 + 298 = 606) fit; a third one does not
+        // (914 pt) and stays in the queue instead of being drawn off-screen.
         assert_eq!(notif_fit_count(&[three_rows; 4], 788.0), 2);
-        assert_eq!(notif_stack_height(&[three_rows; 4], 2), 786.0);
+        assert_eq!(notif_stack_height(&[three_rows; 4], 2), 606.0);
         // A taller work area shows three cards, never more.
         assert_eq!(notif_fit_count(&[three_rows; 6], 1184.0), 3);
         assert_eq!(notif_fit_count(&[three_rows; 6], 3000.0), 3);
-        assert_eq!(notif_stack_height(&[three_rows; 6], 3), 1184.0);
+        assert_eq!(notif_stack_height(&[three_rows; 6], 3), 914.0);
         // Smaller work areas show fewer cards; one card is always shown and
         // an empty queue shows nothing.
         assert_eq!(notif_fit_count(&[three_rows, three_rows], 500.0), 1);
         assert_eq!(notif_fit_count(&[three_rows], 100.0), 1);
         assert_eq!(notif_fit_count(&[], 800.0), 0);
         assert_eq!(notif_stack_height(&[three_rows], 0), 0.0);
-        // Mixed card heights: 332 + 10 + 360 = 702 fits into 750, a third
-        // card does not; 701 is already too small for two cards.
-        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 750.0), 2);
-        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 702.0), 2);
-        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 701.0), 1);
+        // Mixed card heights: 242 + 10 + 360 = 612 fits; adding the third
+        // card needs 612 + 10 + 298 = 920 pt; 611 is too small for two cards.
+        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 920.0), 3);
+        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 919.0), 2);
+        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 612.0), 2);
+        assert_eq!(notif_fit_count(&[one_row, 360.0, three_rows], 611.0), 1);
         // Card height depends only on the visible list rows (1..=3).
-        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 1)), 332.0);
-        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 3)), 388.0);
-        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 40)), 388.0);
+        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 1)), 242.0);
+        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 3)), 298.0);
+        assert_eq!(notif_card_height(&card(1, NotifKind::Denied, 40)), 298.0);
     }
 
     #[test]
@@ -7609,6 +9782,7 @@ mod editor_tests {
             kind: EditorKind::New,
             rule,
             tab: EditorTab::General,
+            wizard_step: WizardStep::Target,
             new_process: String::new(),
             manual_path: String::new(),
             manual_kind: "folder".to_string(),
@@ -7617,6 +9791,7 @@ mod editor_tests {
             new_grant_process: String::new(),
             error: None,
             pending_op: None,
+            elevated: None,
         }
     }
 
@@ -7704,13 +9879,19 @@ mod editor_tests {
     }
 
     #[test]
-    fn profile_rejects_deny_all_mode_and_blacklisted_apps() {
+    fn profile_allows_deny_all_exceptions_and_rejects_blacklisted_apps() {
+        // «Запретить всем» accepts per-object exceptions for chosen apps.
         let mut ed = editor_with(FG_MODE_DENY_ALL, true, &[r"C:\Data"]);
         ed.grant_paths = vec![r"C:\Data".to_string()];
         ed.grant_processes = vec!["chrome.exe".to_string()];
-        assert!(!editor_add_profile(&mut ed));
-        assert!(ed.error.as_deref().unwrap_or("").contains("Запретить всем"));
+        assert!(editor_add_profile(&mut ed));
+        assert_eq!(ed.rule.mode, FG_MODE_DENY_ALL);
+        assert_eq!(ed.rule.exceptions.len(), 1);
+        assert_eq!(ed.rule.exceptions[0].process, "chrome.exe");
+        assert_eq!(ed.rule.exceptions[0].path, r"C:\Data");
+        assert!(ed.error.is_none());
 
+        // The explicit black list wins over exceptions and is rejected here.
         let mut ed = editor_with(FG_MODE_ALLOW_LISTED, true, &[r"C:\Data"]);
         ed.rule.processes_deny =
             vec![r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()];
@@ -7758,15 +9939,15 @@ mod editor_tests {
     }
 
     #[test]
-    fn editor_add_process_in_deny_all_switches_to_allow_listed() {
+    fn editor_add_process_in_deny_all_keeps_mode() {
         let mut ed = editor_with(FG_MODE_DENY_ALL, true, &[]);
         assert!(editor_add_process(&mut ed, "chrome.exe"));
-        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert_eq!(ed.rule.mode, FG_MODE_DENY_ALL);
         assert_eq!(ed.rule.processes, vec!["chrome.exe".to_string()]);
         assert!(ed.error.is_none());
-        // The next add happens already in allow-list mode and keeps it.
+        // Subsequent adds never switch the mode either.
         assert!(editor_add_process(&mut ed, "notepad.exe"));
-        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert_eq!(ed.rule.mode, FG_MODE_DENY_ALL);
         assert_eq!(ed.rule.processes.len(), 2);
     }
 
@@ -7824,7 +10005,7 @@ mod editor_tests {
             ed.rule.processes,
             vec![r"C:\Program Files\App\app.exe".to_string()]
         );
-        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert_eq!(ed.rule.mode, FG_MODE_DENY_ALL);
         assert!(editor_add_process(&mut ed, "  notepad.exe "));
         assert_eq!(ed.rule.processes[1], "notepad.exe");
         // Duplicate check runs on the trimmed value.
@@ -7834,7 +10015,7 @@ mod editor_tests {
     }
 
     #[test]
-    fn editor_batch_add_processes_adds_all_and_switches_mode() {
+    fn editor_batch_add_processes_adds_all_and_keeps_mode() {
         let mut ed = editor_with(FG_MODE_DENY_ALL, true, &[]);
         let paths = [
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -7850,7 +10031,7 @@ mod editor_tests {
             }
         }
         assert!(errs.is_empty());
-        assert_eq!(ed.rule.mode, FG_MODE_ALLOW_LISTED);
+        assert_eq!(ed.rule.mode, FG_MODE_DENY_ALL);
         assert_eq!(
             ed.rule.processes,
             paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()
@@ -7930,10 +10111,10 @@ mod rule_card_tests {
         for mode in [FG_MODE_ALLOW_LISTED, FG_MODE_ASK, FG_MODE_TRUSTED_ONLY] {
             let (label, fg, bg) = process_access_right(mode);
             assert_eq!(label, "Доступ разрешён");
-            assert_eq!((fg, bg), (GREEN, GREEN_DARK));
+            assert_eq!((fg, bg), (col_patina_deep(), col_patina_pale()));
         }
         let (label, fg, bg) = process_access_right(FG_MODE_DENY_LISTED);
         assert_eq!(label, "Доступ запрещён");
-        assert_eq!((fg, bg), (RED, RED_DARK));
+        assert_eq!((fg, bg), (col_vermilion_deep(), col_vermilion_pale()));
     }
 }

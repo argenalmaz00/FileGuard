@@ -201,6 +201,50 @@ static BOOLEAN FgUnicodeEqualCI(_In_ PCUNICODE_STRING A, _In_ PCUNICODE_STRING B
     return TRUE;
 }
 
+/* Case-insensitive suffix test, treating '/' as '\'. */
+static BOOLEAN FgPathEndsWithCI(_In_reads_(Chars) const WCHAR *Path, ULONG Chars, _In_z_ const WCHAR *Suffix)
+{
+    ULONG slen = 0;
+    ULONG start, i;
+
+    while (Suffix[slen] != L'\0') {
+        slen++;
+    }
+    if (Path == NULL || Chars < slen) {
+        return FALSE;
+    }
+    start = Chars - slen;
+    for (i = 0; i < slen; i++) {
+        WCHAR a = Path[start + i];
+        if (a == L'/') {
+            a = L'\\';
+        }
+        if (!FgCharEqualCI(a, Suffix[i])) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/*
+ * FileGuard's own executables must always be able to work with protected
+ * objects (the GUI editor, the service), regardless of rules, modes, deny
+ * lists and exceptions. Only the path tail is compared so that both DOS
+ * paths (C:\Program Files\FileGuard\bin\...) and NT device paths
+ * (\Device\HarddiskVolumeX\Program Files\FileGuard\bin\...) match.
+ */
+static BOOLEAN FgIsSelfProcess(_In_opt_ PCUNICODE_STRING ImagePath)
+{
+    ULONG chars;
+
+    if (ImagePath == NULL || ImagePath->Buffer == NULL || ImagePath->Length == 0) {
+        return FALSE;
+    }
+    chars = ImagePath->Length / sizeof(WCHAR);
+    return FgPathEndsWithCI(ImagePath->Buffer, chars, L"\\FileGuard\\bin\\fileguard-gui.exe") ||
+           FgPathEndsWithCI(ImagePath->Buffer, chars, L"\\FileGuard\\bin\\fileguard-service.exe");
+}
+
 /*
  * A rule path matches:
  *  - exact object (same path),
@@ -272,6 +316,17 @@ static BOOLEAN FgFindRuleLocked(
     ULONG i, j;
     ULONG bestLen = 0;
     FG_RULE_ENTRY *best = NULL;
+    ULONG EffectiveMask = RequestedMask;
+
+    /*
+     * "Read" (FG_ACCESS_READ) covers directory browsing: opening a directory
+     * to enumerate it is reported as FG_ACCESS_LIST_DIR, so a rule that
+     * restricts reading must restrict listing even if it only has the READ
+     * bit set (legacy rules saved before listing was folded into reading).
+     */
+    if ((EffectiveMask & FG_ACCESS_LIST_DIR) != 0) {
+        EffectiveMask |= FG_ACCESS_READ;
+    }
 
     for (i = 0; i < FG_MAX_RULES; i++) {
         FG_RULE_ENTRY *rule = &g_Rules[i];
@@ -281,7 +336,7 @@ static BOOLEAN FgFindRuleLocked(
         if ((rule->Flags & FG_RULE_FLAG_ENABLED) == 0) {
             continue;
         }
-        if ((rule->AccessMask & RequestedMask) == 0) {
+        if ((rule->AccessMask & EffectiveMask) == 0) {
             continue;
         }
         for (j = 0; j < rule->PathCount && j < FG_MAX_RULE_PATHS; j++) {
@@ -564,20 +619,32 @@ FG_EVAL_RESULT FgEvaluateAccess(
         haveImage = TRUE;
     }
 
+    /*
+     * FileGuard's own processes are always allowed: never denied and not
+     * journaled, so they do not clutter the event ring. This check runs
+     * before any rule, mode, deny list or exception is considered.
+     */
+    if (haveImage && FgIsSelfProcess(imagePath)) {
+        if (imageAllocated && imagePath != NULL) {
+            ExFreePool(imagePath);
+        }
+        return res;
+    }
+
     ExAcquirePushLockShared(&g_RuleLock);
     if (g_Enabled != 0 &&
         FgFindRuleLocked(TargetPath, RequestedMask, &ruleId, &mode, &flags)) {
         listed = FgIsProcessInListLocked(ruleId, imagePath, FALSE);
-        if (mode != FG_MODE_DENY_ALL && haveImage &&
-            FgIsExceptionLocked(ruleId, imagePath, TargetPath)) {
-            /* Explicit per-object user allow overrides the rule's process
-             * lists and mode; "deny all" still applies to every process. */
-            deny = FALSE;
-            reason = FG_REASON_NONE;
-        } else if (haveImage && FgIsProcessInListLocked(ruleId, imagePath, TRUE)) {
-            /* Explicit deny list overrides every mode of the rule. */
+        if (haveImage && FgIsProcessInListLocked(ruleId, imagePath, TRUE)) {
+            /* Explicit deny list overrides every mode of the rule and the
+             * per-object exceptions. */
             deny = TRUE;
             reason = FG_REASON_PROCESS_DENIED;
+        } else if (haveImage && FgIsExceptionLocked(ruleId, imagePath, TargetPath)) {
+            /* Explicit per-object user allow overrides the rule's process
+             * lists and mode, including "deny all". */
+            deny = FALSE;
+            reason = FG_REASON_NONE;
         } else switch (mode) {
         case FG_MODE_DENY_ALL:
             deny = TRUE;
@@ -693,11 +760,20 @@ FG_EVAL_RESULT FgEvaluateProtectedRename(
         return res;
     }
 
+    haveImage = FgGetProcessImagePath(Requestor, &imagePath);
+    /* Same self-pass as in FgEvaluateAccess: FileGuard's own processes may
+     * rename/move protected trees. */
+    if (haveImage && FgIsSelfProcess(imagePath)) {
+        if (imagePath != NULL) {
+            ExFreePool(imagePath);
+        }
+        return res;
+    }
+
     res.Decision = FG_DECISION_DENY;
     res.Reason = FG_REASON_PROTECTED_ANCESTOR;
     res.RuleId = bestRuleId;
 
-    haveImage = FgGetProcessImagePath(Requestor, &imagePath);
     FgRecordEvent(FG_OP_SET_INFO, FG_ACCESS_RENAME, &res, SourcePath,
                   haveImage ? imagePath : NULL, ProcessId, ThreadId);
     if (haveImage && imagePath != NULL) {

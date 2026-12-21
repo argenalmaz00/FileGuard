@@ -256,6 +256,18 @@ fn worker_loop(rx: Receiver<Command>, tx: Sender<Snapshot>, ctx: eframe::egui::C
     }
 }
 
+/// Executes one mutating command synchronously on the calling thread. Used by
+/// the elevated `--apply-settings` helper of the settings window, which has no
+/// egui worker loop: it sends `update_settings` and exits. Returns the
+/// service's error text on failure.
+pub fn execute_sync(cmd: Command) -> Result<(), String> {
+    match execute(cmd) {
+        Some(r) if r.ok => Ok(()),
+        Some(r) => Err(r.message),
+        None => Err("Команда не изменяет состояние службы".into()),
+    }
+}
+
 /// Starts the IPC worker thread and returns the command sender and snapshot
 /// receiver. Every delivered snapshot wakes the egui context, so a minimized
 /// or hidden main window still processes events and shows notification cards.

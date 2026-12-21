@@ -10,10 +10,15 @@
 //! v4: per-object exceptions (`FG_CMD_ADD_EXCEPTION`,
 //! `FG_CMD_CLEAR_EXCEPTIONS`): a `(rule, process, path)` triple explicitly
 //! allowed by the user in the notification window overrides the rule's
-//! process lists and mode (except deny-all).
+//! process lists and mode, including deny-all (the explicit deny list still
+//! wins).
 //! v5: a directory rename that would move a protected path (the renamed
 //! directory is the protected object itself or a strict ancestor of it) is
 //! denied with `FG_REASON_PROTECTED_ANCESTOR` when the rule covers renaming.
+//!
+//! Behaviour note (no ABI change): `FG_ACCESS_READ` covers
+//! `FG_ACCESS_LIST_DIR` when a rule is matched (both in the driver and in the
+//! reference evaluator below), so a read-only rule also blocks listing.
 
 // ---- Limits ---------------------------------------------------------------
 

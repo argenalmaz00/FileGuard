@@ -239,6 +239,11 @@ pub fn normalize_rule(mut rule: Rule) -> Result<Rule, String> {
     if rule.access_mask == 0 {
         return Err("Выберите хотя бы одну операцию, на которую действует правило".into());
     }
+    // Directory browsing is folded into "read": a rule that restricts reading
+    // also restricts listing, so the listing bit always accompanies READ.
+    if rule.access_mask & FG_ACCESS_READ != 0 {
+        rule.access_mask |= FG_ACCESS_LIST_DIR;
+    }
     if rule.paths.is_empty() {
         return Err("Добавьте хотя бы один защищаемый путь".into());
     }
@@ -270,40 +275,39 @@ pub fn normalize_rule(mut rule: Rule) -> Result<Rule, String> {
     let allow = rule.processes.clone();
     rule.processes_deny.retain(|d| !allow.iter().any(|p| proc_entries_overlap(p, d)));
 
-    // Preconfigured per-object access profiles. Deny-all has no exceptions;
-    // every exception must stay inside a protected path of the rule and may
-    // not name a process from the explicit deny list.
+    // Per-object exceptions (process + object). They work in every mode,
+    // including deny-all, where they are the only way to open access. Every
+    // exception must stay inside a protected path of the rule and may not
+    // name a process from the explicit deny list.
     let mut exceptions: Vec<RuleException> = Vec::new();
-    if rule.mode != FG_MODE_DENY_ALL {
-        for ex in &rule.exceptions {
-            let Some(process) = normalize_proc_entry(&ex.process) else {
-                return Err("В исключении доступа не указано приложение".into());
-            };
-            let raw_path = ex.path.trim().trim_matches('"').trim();
-            if raw_path.is_empty() {
-                return Err(format!("Для приложения «{process}» не указан путь исключения"));
-            }
-            let path = normalize_dos_path(raw_path)?;
-            if !rule_covers_path(&rule, &path) {
-                return Err(format!(
-                    "Исключение для «{process}» указывает на объект вне защищаемых путей правила: {path}"
-                ));
-            }
-            if rule.processes_deny.iter().any(|d| proc_entries_overlap(d, &process)) {
-                return Err(format!(
-                    "Приложение «{process}» внесено в чёрный список правила и не может иметь исключений"
-                ));
-            }
-            if !exceptions
-                .iter()
-                .any(|x: &RuleException| x.path.eq_ignore_ascii_case(&path) && proc_entries_overlap(&x.process, &process))
-            {
-                exceptions.push(RuleException { process, path });
-            }
+    for ex in &rule.exceptions {
+        let Some(process) = normalize_proc_entry(&ex.process) else {
+            return Err("В исключении доступа не указано приложение".into());
+        };
+        let raw_path = ex.path.trim().trim_matches('"').trim();
+        if raw_path.is_empty() {
+            return Err(format!("Для приложения «{process}» не указан путь исключения"));
         }
-        if exceptions.len() > FG_MAX_EXCEPTIONS as usize {
-            return Err(format!("В правиле допустимо не более {FG_MAX_EXCEPTIONS} исключений доступа"));
+        let path = normalize_dos_path(raw_path)?;
+        if !rule_covers_path(&rule, &path) {
+            return Err(format!(
+                "Исключение для «{process}» указывает на объект вне защищаемых путей правила: {path}"
+            ));
         }
+        if rule.processes_deny.iter().any(|d| proc_entries_overlap(d, &process)) {
+            return Err(format!(
+                "Приложение «{process}» внесено в чёрный список правила и не может иметь исключений"
+            ));
+        }
+        if !exceptions
+            .iter()
+            .any(|x: &RuleException| x.path.eq_ignore_ascii_case(&path) && proc_entries_overlap(&x.process, &process))
+        {
+            exceptions.push(RuleException { process, path });
+        }
+    }
+    if exceptions.len() > FG_MAX_EXCEPTIONS as usize {
+        return Err(format!("В правиле допустимо не более {FG_MAX_EXCEPTIONS} исключений доступа"));
     }
     rule.exceptions = exceptions;
     Ok(rule)
@@ -738,7 +742,8 @@ impl Core {
     ///    deny list;
     ///  * mode 3 (deny listed): remove from the mode's deny list and from
     ///    the explicit deny list;
-    ///  * mode 1 (deny all): impossible, every process is denied.
+    ///  * mode 1 (deny all): impossible as a whole-rule grant; access is
+    ///    opened per object via `allow_paths` (exceptions).
     pub fn allow_process(&mut self, rule_id: u32, process: &str, user: &str) -> Result<Rule, String> {
         let Some(mut rule) = self.storage.get_rule(rule_id)? else {
             return Err("Правило не найдено".into());
@@ -834,8 +839,9 @@ impl Core {
     ///
     /// Privilege split (`elevated` = the calling GUI runs with an elevated
     /// administrator token):
-    ///  * an administrator may allow any covered objects under any rule
-    ///    except "deny all", as a deliberate policy override;
+    ///  * an administrator may allow any covered objects under any rule,
+    ///    including "deny all" (where exceptions are the only way to open
+    ///    access), as a deliberate policy override;
     ///  * a non-elevated user may only answer an "ask user" prompt: the rule
     ///    must be in ask mode, `ack_ids` must reference currently pending
     ///    confirmations of this rule and process, and every allowed object
@@ -857,9 +863,6 @@ impl Core {
         let p = process.trim().to_string();
         if p.is_empty() {
             return Err("Не указан процесс".into());
-        }
-        if parent.mode == FG_MODE_DENY_ALL {
-            return Err("Правило «Запретить всем» не разрешает доступ ни одному процессу: измените правило или отключите его".into());
         }
         if !elevated {
             if parent.mode != FG_MODE_ASK {
@@ -1050,10 +1053,24 @@ mod tests {
     }
 
     #[test]
-    fn normalize_rule_drops_exceptions_in_deny_all_mode() {
+    fn normalize_rule_keeps_exceptions_in_deny_all_mode() {
         let mut r = rule(FG_MODE_DENY_ALL, true, &[r"C:\Data"]);
         r.exceptions = vec![RuleException { process: "chrome.exe".into(), path: r"C:\Data".into() }];
         let ok = normalize_rule(r).expect("deny-all rule");
-        assert!(ok.exceptions.is_empty());
+        assert_eq!(ok.exceptions.len(), 1);
+        assert_eq!(ok.exceptions[0].process, "chrome.exe");
+    }
+
+    #[test]
+    fn normalize_rule_read_implies_directory_listing() {
+        let mut r = rule(FG_MODE_DENY_ALL, true, &[r"C:\Data"]);
+        r.access_mask = FG_ACCESS_READ;
+        let ok = normalize_rule(r).expect("read-only rule");
+        assert_eq!(ok.access_mask, FG_ACCESS_READ | FG_ACCESS_LIST_DIR);
+
+        let mut r = rule(FG_MODE_DENY_ALL, true, &[r"C:\Data"]);
+        r.access_mask = FG_ACCESS_WRITE;
+        let ok = normalize_rule(r).expect("write-only rule");
+        assert_eq!(ok.access_mask, FG_ACCESS_WRITE);
     }
 }

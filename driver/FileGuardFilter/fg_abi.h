@@ -7,9 +7,12 @@
  * regardless of the rule mode (explicit deny overrides allow / ask modes).
  * v4: per-object exceptions (FG_CMD_ADD_EXCEPTION / FG_CMD_CLEAR_EXCEPTIONS).
  * A matching (rule, process, path) exception allows the request regardless
- * of the rule's process lists and mode (except deny-all).
+ * of the rule's process lists and mode (including deny-all; the explicit
+ * deny list still wins).
  * v5: protection against moving protected paths by renaming an ancestor
  * directory: FG_REASON_PROTECTED_ANCESTOR.
+ * Behaviour notes (no ABI change): FG_ACCESS_READ covers FG_ACCESS_LIST_DIR
+ * when matching a rule, so a read-only rule also blocks directory listing.
  * Keep in sync with crates/fileguard-protocol/src/abi.rs
  */
 #ifndef FG_ABI_H
