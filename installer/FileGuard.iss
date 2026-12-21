@@ -21,7 +21,7 @@
 ; build-installer.ps1 передаёт актуальную версию из Cargo.toml через /DAppVersion=...
 ; Значение ниже — запасное для ручного запуска ISCC.exe (tools\bump-version.ps1 обновляет и его).
 #ifndef AppVersion
-#define AppVersion "0.11.0"
+#define AppVersion "0.11.1"
 #endif
 #define AppPublisher "FileGuard"
 #define ServiceName "FileGuardService"

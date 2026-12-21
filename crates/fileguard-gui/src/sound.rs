@@ -1,6 +1,6 @@
 //! Sound alert for blocked access.
 //!
-//! A short warning WAV (1 s, 48 kHz stereo PCM) is embedded into the GUI
+//! A short warning WAV (~0.69 s, 48 kHz stereo PCM) is embedded into the GUI
 //! binary and played asynchronously via `winmm!PlaySoundW` whenever a new red
 //! "Доступ запрещён" notification card appears. Ask-mode prompts ("Запрос
 //! доступа", amber cards) stay silent: only blocked access is alerted.
@@ -22,7 +22,7 @@ const SND_NODEFAULT: u32 = 0x0002;
 const SND_NOSTOP: u32 = 0x0010;
 const SND_FILENAME: u32 = 0x0002_0000;
 
-/// Minimum gap between two alerts; the WAV is one second long.
+/// Minimum gap between two alerts; the WAV is about 0.69 s long.
 const MIN_INTERVAL: Duration = Duration::from_millis(1200);
 
 #[link(name = "winmm")]
@@ -60,7 +60,7 @@ fn debug_log(enabled: bool, msg: &str) {
 }
 
 /// Plays the block alert asynchronously. Rate-limited so a burst of blocked
-/// events (or several cards in one snapshot) produces a single 1 s warning.
+/// events (or several cards in one snapshot) produces a single short warning.
 pub fn play_block_alert() {
     let debug = std::env::var_os("FILEGUARD_SOUND_DEBUG").is_some();
     let state = SOUND.get_or_init(|| {
