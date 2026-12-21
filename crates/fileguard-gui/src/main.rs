@@ -4,9 +4,11 @@
 //! FileGuard service. Talks to the service over the local control pipe
 //! (see `ipc.rs`); all protection decisions are taken in the kernel driver.
 //!
-//! The GUI is a pure client: it never elevates or relaunches itself. Whether
-//! the user may change rules, settings and protection is decided by the
-//! service (`ServiceInfo::can_manage`); the client only renders that state.
+//! The GUI is a client of the service: whether the user may change rules and
+//! settings is decided by the service (`ServiceInfo::can_manage`); the client
+//! only renders that state. The separate settings window is launched from the
+//! main window with the Windows UAC shield (`runas`, switch `--settings`), so
+//! it always runs with administrator rights.
 
 mod ipc;
 mod sound;
@@ -19,9 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame,
-    Layout, Margin, PointerButton, Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextStyle,
-    Ui, ViewportCommand,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Layout, Margin, PointerButton, Rect, ResizeDirection, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, TextStyle, Ui, ViewportCommand,
 };
 use fileguard_core::*;
 use fileguard_protocol::paths::normalize_dos_path;
@@ -92,6 +94,55 @@ fn is_autostart_launch(args: &[String]) -> bool {
     args.iter().any(|a| a.eq_ignore_ascii_case("--autostart"))
 }
 
+/// True when the GUI was started as the separate settings window. The main
+/// window launches this mode through `ShellExecuteW("runas")`, so the process
+/// runs elevated and does not set up a tray icon or the notification window.
+fn is_settings_launch(args: &[String]) -> bool {
+    args.iter().any(|a| a.eq_ignore_ascii_case("--settings"))
+}
+
+/// Launches the separate settings window with administrator rights (UAC).
+/// Returns a user-facing error when elevation was cancelled or unavailable.
+fn launch_settings_elevated() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Не удалось определить путь к FileGuard: {e}"))?;
+    let exe_w: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb_w: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let params_w: Vec<u16> = "--settings"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: all pointers are valid NUL-terminated UTF-16 strings that live
+    // for the duration of the call; ShellExecuteW does not retain them.
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb_w.as_ptr(),
+            exe_w.as_ptr(),
+            params_w.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns a value > 32 on success, otherwise an error code.
+    if r as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Окно настроек не открыто: запуск от имени администратора отменён или недоступен (код {})",
+            r as isize
+        ))
+    }
+}
+
 /// Acquires the session-local single-instance mutex. Returns `None` when
 /// another FileGuard GUI already owns it. On success the returned handle is
 /// kept open for the whole process lifetime (the OS releases the mutex on
@@ -99,12 +150,12 @@ fn is_autostart_launch(args: &[String]) -> bool {
 ///
 /// If the mutex cannot be created at all, `Some(null)` is returned and the
 /// GUI runs without single-instance protection instead of refusing to start.
-fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+fn acquire_single_instance_named(name: &str) -> Option<windows_sys::Win32::Foundation::HANDLE> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\FileGuardGuiInstance\0".encode_utf16().collect();
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `name` is a valid NUL-terminated UTF-16 string; the mutex has no
     // security descriptor and is not initially owned.
     unsafe {
@@ -128,6 +179,14 @@ fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
     }
 }
 
+fn acquire_single_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    acquire_single_instance_named("Local\\FileGuardGuiInstance")
+}
+
+fn acquire_settings_instance() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    acquire_single_instance_named("Local\\FileGuardGuiSettingsInstance")
+}
+
 fn is_drive_root(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() == 3 && b[1] == b':' && b[2] == b'\\'
@@ -138,7 +197,12 @@ fn default_rule_name_for(path: &str) -> String {
         format!("Диск {}", &path[..2])
     } else {
         let trimmed = path.trim_end_matches('\\');
-        trimmed.rsplit('\\').next().filter(|s| !s.is_empty()).unwrap_or(path).to_string()
+        trimmed
+            .rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(path)
+            .to_string()
     }
 }
 
@@ -147,7 +211,11 @@ fn drives() -> Vec<String> {
         .filter_map(|i| {
             let letter = (b'A' + i) as char;
             let root = format!("{letter}:\\");
-            if std::path::Path::new(&root).exists() { Some(root) } else { None }
+            if std::path::Path::new(&root).exists() {
+                Some(root)
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -157,7 +225,11 @@ fn proc_short(path: &str) -> String {
     if p.is_empty() {
         return "(не определён)".to_string();
     }
-    p.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
+    p.rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(p)
+        .to_string()
 }
 
 /// Clock time `HH:MM` for the tray journal lines.
@@ -229,12 +301,19 @@ fn fmt_num(n: i64) -> String {
         }
         out.push(ch);
     }
-    if neg { format!("-{out}") } else { out }
+    if neg {
+        format!("-{out}")
+    } else {
+        out
+    }
 }
 
 fn time_full(ms: i64) -> String {
     match chrono::DateTime::from_timestamp_millis(ms) {
-        Some(dt) => dt.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M:%S").to_string(),
+        Some(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%d.%m.%Y %H:%M:%S")
+            .to_string(),
         None => "—".to_string(),
     }
 }
@@ -259,7 +338,9 @@ fn kind_color(kind: &str) -> (Color32, Color32) {
     }
 }
 
-fn mask_for_editor(mask: u32) -> u32 { mask & FG_ACCESS_ALL }
+fn mask_for_editor(mask: u32) -> u32 {
+    mask & FG_ACCESS_ALL
+}
 
 /// Application emblem: 64x64 straight RGBA, generated from the source PNG by
 /// tools\make_icon.py. It is both the executable icon and the in-app logo.
@@ -268,7 +349,11 @@ const ICON_64: &[u8] = include_bytes!("../assets/icon_64.rgba");
 /// Linearly interpolates two opaque colours (`t` in `0.0..=1.0`).
 fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let ch = |x: u8, y: u8| {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
 }
 
@@ -317,7 +402,11 @@ fn apply_dwm_corners(hwnd: isize, maximized: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     };
-    let pref: i32 = if maximized { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
+    let pref: i32 = if maximized {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
     // SAFETY: `hwnd` is the live top-level window handle of the main viewport;
     // `pref` is a valid 4-byte DWM_WINDOW_CORNER_PREFERENCE value.
     unsafe {
@@ -385,7 +474,10 @@ fn badge_dot(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, dot: Color32) {
         dot,
     );
     ui.painter().galley(
-        egui::pos2(rect.left() + pad.x + dot_area, rect.center().y - galley.size().y / 2.0),
+        egui::pos2(
+            rect.left() + pad.x + dot_area,
+            rect.center().y - galley.size().y / 2.0,
+        ),
         galley,
         fg,
     );
@@ -406,7 +498,8 @@ enum CaptionKind {
 /// a hand-painted glyph (no font glyphs that could be missing). Returns `true`
 /// when the button was clicked.
 fn caption_button(ui: &mut Ui, kind: CaptionKind, maximized: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(CAPTION_BTN_W, TITLEBAR_H), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(CAPTION_BTN_W, TITLEBAR_H), Sense::click());
     let hover = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
@@ -447,7 +540,8 @@ fn caption_button(ui: &mut Ui, kind: CaptionKind, maximized: bool) -> bool {
         CaptionKind::Maximize if maximized => {
             // "Restore": two overlapping squares (front one masks the back).
             let back = Rect::from_center_size(center + egui::vec2(1.4, -1.4), egui::vec2(8.2, 8.2));
-            let front = Rect::from_center_size(center + egui::vec2(-1.4, 1.4), egui::vec2(8.2, 8.2));
+            let front =
+                Rect::from_center_size(center + egui::vec2(-1.4, 1.4), egui::vec2(8.2, 8.2));
             painter.rect_stroke(back, CornerRadius::same(1), stroke, StrokeKind::Inside);
             painter.rect_filled(front.expand(0.8), CornerRadius::ZERO, bg);
             painter.rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
@@ -480,22 +574,82 @@ fn caption_button(ui: &mut Ui, kind: CaptionKind, maximized: bool) -> bool {
 }
 
 fn accent_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_owned()).color(Color32::WHITE).strong())
-        .fill(ACCENT)
-        .corner_radius(CornerRadius::same(7))
+    egui::Button::new(
+        RichText::new(text.to_owned())
+            .color(Color32::WHITE)
+            .strong(),
+    )
+    .fill(ACCENT)
+    .corner_radius(CornerRadius::same(7))
+}
+
+/// Action button that opens an administrator window or workflow. The Windows
+/// UAC shield is shown before the label when the icon is available.
+fn shielded_button(
+    text: &str,
+    shield: Option<&egui::TextureHandle>,
+    primary: bool,
+) -> egui::Button<'static> {
+    let label = RichText::new(text.to_owned())
+        .color(Color32::WHITE)
+        .strong();
+    let btn = match shield {
+        Some(tex) => {
+            let img = egui::Image::new(egui::load::SizedTexture::new(
+                tex.id(),
+                egui::vec2(17.0, 17.0),
+            ));
+            egui::Button::new((img, label)).gap(5.0)
+        }
+        None => egui::Button::new(label),
+    };
+    btn.fill(if primary {
+        ACCENT
+    } else {
+        Color32::from_rgb(36, 48, 69)
+    })
+    .corner_radius(CornerRadius::same(7))
+}
+
+/// Selectable tab used in the rule editor and the separate settings window.
+/// The active tab is filled with the accent colour so the current section is
+/// obvious at a glance.
+fn tab_button(ui: &mut Ui, text: &str, active: bool) -> egui::Response {
+    let fg = if active { Color32::WHITE } else { MUTED };
+    let fill = if active { ACCENT_DARK } else { CARD };
+    let stroke = if active {
+        Stroke::new(1.2, ACCENT)
+    } else {
+        Stroke::new(1.0, BORDER)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text.to_owned()).size(13.0).strong().color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(0.0, 34.0)),
+    )
 }
 
 fn danger_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_owned()).color(Color32::from_rgb(255, 235, 235)).strong())
-        .fill(Color32::from_rgb(153, 27, 27))
-        .corner_radius(CornerRadius::same(7))
+    egui::Button::new(
+        RichText::new(text.to_owned())
+            .color(Color32::from_rgb(255, 235, 235))
+            .strong(),
+    )
+    .fill(Color32::from_rgb(153, 27, 27))
+    .corner_radius(CornerRadius::same(7))
 }
 
 /// Primary positive action ("Разрешить") of the notification window.
 fn success_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_owned()).color(Color32::from_rgb(236, 253, 245)).strong())
-        .fill(Color32::from_rgb(15, 118, 86))
-        .corner_radius(CornerRadius::same(7))
+    egui::Button::new(
+        RichText::new(text.to_owned())
+            .color(Color32::from_rgb(236, 253, 245))
+            .strong(),
+    )
+    .fill(Color32::from_rgb(15, 118, 86))
+    .corner_radius(CornerRadius::same(7))
 }
 
 /// "Разрешить" button of a blocked notification. When `shield` is set, the
@@ -505,14 +659,21 @@ fn success_button(text: &str) -> egui::Button<'static> {
 /// management rights (`ServiceInfo::can_manage`). For "ask user" prompts
 /// (mode 4) the shield is omitted because an ordinary user answers them
 /// directly.
-fn allow_button(label: &str, shield: Option<&egui::TextureHandle>, size: f32) -> egui::Button<'static> {
+fn allow_button(
+    label: &str,
+    shield: Option<&egui::TextureHandle>,
+    size: f32,
+) -> egui::Button<'static> {
     let text = RichText::new(label.to_owned())
         .size(size)
         .color(Color32::from_rgb(236, 253, 245))
         .strong();
     let btn = match shield {
         Some(tex) => {
-            let img = egui::Image::new(egui::load::SizedTexture::new(tex.id(), egui::vec2(17.0, 17.0)));
+            let img = egui::Image::new(egui::load::SizedTexture::new(
+                tex.id(),
+                egui::vec2(17.0, 17.0),
+            ));
             egui::Button::new((img, text)).gap(5.0)
         }
         None => egui::Button::new(text),
@@ -543,7 +704,10 @@ fn card_danger_button(label: &str) -> egui::Button<'static> {
 
 fn short_time(ms: i64) -> String {
     match chrono::DateTime::from_timestamp_millis(ms) {
-        Some(dt) => dt.with_timezone(&chrono::Local).format("%H:%M:%S").to_string(),
+        Some(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string(),
         None => "—".to_string(),
     }
 }
@@ -638,12 +802,27 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
                 .striped(true)
                 .spacing([14.0, 7.0])
                 .show(ui, |ui| {
-                    for h in ["Время", "Решение", "Приложение", "PID", "Пользователь", "Операция", "Доступ", "Объект", "Правило", "Причина"] {
+                    for h in [
+                        "Время",
+                        "Решение",
+                        "Приложение",
+                        "PID",
+                        "Пользователь",
+                        "Операция",
+                        "Доступ",
+                        "Объект",
+                        "Правило",
+                        "Причина",
+                    ] {
                         ui.label(RichText::new(h).size(12.0).color(MUTED).strong());
                     }
                     ui.end_row();
                     for e in events {
-                        ui.label(RichText::new(time_full(e.timestamp_ms)).size(12.0).color(MUTED));
+                        ui.label(
+                            RichText::new(time_full(e.timestamp_ms))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
                         if e.decision == FG_DECISION_DENY {
                             badge(ui, "Заблокировано", RED, RED_DARK);
                         } else {
@@ -685,12 +864,14 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
                         let mask_txt = access_mask_names(e.access_mask);
                         let r = ui.add_sized(
                             [150.0, 18.0],
-                            egui::Label::new(RichText::new(&mask_txt).size(12.0).color(MUTED)).truncate(),
+                            egui::Label::new(RichText::new(&mask_txt).size(12.0).color(MUTED))
+                                .truncate(),
                         );
                         let _ = r.on_hover_text(mask_txt);
                         let r = ui.add_sized(
                             [320.0, 18.0],
-                            egui::Label::new(RichText::new(&e.path).size(12.0).color(TEXT)).truncate(),
+                            egui::Label::new(RichText::new(&e.path).size(12.0).color(TEXT))
+                                .truncate(),
                         );
                         let _ = r.on_hover_text(&e.path);
                         let rule_txt = if e.rule_name.is_empty() {
@@ -707,18 +888,28 @@ fn draw_events_table(ui: &mut Ui, events: &[EventRecord]) {
                         if e.flags & FG_EVENT_FLAG_NEEDS_CONFIRMATION != 0 {
                             reason.push_str(" · запрос");
                         }
-                        ui.label(
-                            RichText::new(reason)
-                                .size(12.0)
-                                .color(if e.decision == FG_DECISION_DENY { RED } else { MUTED }),
-                        );
+                        ui.label(RichText::new(reason).size(12.0).color(
+                            if e.decision == FG_DECISION_DENY {
+                                RED
+                            } else {
+                                MUTED
+                            },
+                        ));
                         ui.end_row();
                     }
                 });
         });
 }
 
-fn bar_row(ui: &mut Ui, label: &str, value: i64, max: i64, color: Color32, suffix: &str, tooltip: &str) {
+fn bar_row(
+    ui: &mut Ui,
+    label: &str,
+    value: i64,
+    max: i64,
+    color: Color32,
+    suffix: &str,
+    tooltip: &str,
+) {
     ui.horizontal(|ui| {
         let r = ui.add_sized(
             [165.0, 18.0],
@@ -727,7 +918,11 @@ fn bar_row(ui: &mut Ui, label: &str, value: i64, max: i64, color: Color32, suffi
         if !tooltip.is_empty() {
             let _ = r.on_hover_text(tooltip);
         }
-        let frac = if max > 0 { (value as f32 / max as f32).clamp(0.0, 1.0) } else { 0.0 };
+        let frac = if max > 0 {
+            (value as f32 / max as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let text = if suffix.is_empty() {
             fmt_num(value)
         } else {
@@ -770,18 +965,16 @@ enum Page {
     Monitoring,
     Stats,
     Audit,
-    Settings,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 6] = [
         Page::Overview,
         Page::Files,
         Page::Rules,
         Page::Monitoring,
         Page::Stats,
         Page::Audit,
-        Page::Settings,
     ];
 
     fn title(self) -> &'static str {
@@ -792,7 +985,6 @@ impl Page {
             Page::Monitoring => "Мониторинг",
             Page::Stats => "Статистика",
             Page::Audit => "История событий",
-            Page::Settings => "Настройки",
         }
     }
 
@@ -804,7 +996,67 @@ impl Page {
             Page::Monitoring => "Журнал в реальном времени",
             Page::Stats => "Сводные показатели",
             Page::Audit => "Аудит изменений",
-            Page::Settings => "Служба и журнал",
+        }
+    }
+}
+
+/// Sections of the separate settings window. Each tab fits on its own screen,
+/// so no option is hidden below the fold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Protection,
+    Journal,
+    Service,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 3] = [
+        SettingsTab::Protection,
+        SettingsTab::Journal,
+        SettingsTab::Service,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            SettingsTab::Protection => "Защита",
+            SettingsTab::Journal => "Журнал событий",
+            SettingsTab::Service => "Служба и драйвер",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            SettingsTab::Protection => "Включение и отключение глобальной защиты",
+            SettingsTab::Journal => "Срок хранения записей журнала",
+            SettingsTab::Service => "Состояние службы, драйвера и автозагрузки",
+        }
+    }
+}
+
+/// Sections of the rule editor. The tabs replace one long scroll: every
+/// section (including access profiles) is visible in the tab strip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorTab {
+    General,
+    Objects,
+    Apps,
+    Profiles,
+}
+
+impl EditorTab {
+    const ALL: [EditorTab; 4] = [
+        EditorTab::General,
+        EditorTab::Objects,
+        EditorTab::Apps,
+        EditorTab::Profiles,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            EditorTab::General => "Основное",
+            EditorTab::Objects => "Защищаемые объекты",
+            EditorTab::Apps => "Приложения",
+            EditorTab::Profiles => "Профили доступа",
         }
     }
 }
@@ -818,7 +1070,12 @@ enum StatsRange {
 }
 
 impl StatsRange {
-    const ALL: [StatsRange; 4] = [StatsRange::All, StatsRange::Today, StatsRange::Days7, StatsRange::Days30];
+    const ALL: [StatsRange; 4] = [
+        StatsRange::All,
+        StatsRange::Today,
+        StatsRange::Days7,
+        StatsRange::Days30,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -835,7 +1092,10 @@ impl StatsRange {
             StatsRange::Today => {
                 use chrono::{Local, TimeZone};
                 let today = Local::now().date_naive().and_hms_opt(0, 0, 0)?;
-                Local.from_local_datetime(&today).single().map(|dt| dt.timestamp_millis())
+                Local
+                    .from_local_datetime(&today)
+                    .single()
+                    .map(|dt| dt.timestamp_millis())
             }
             StatsRange::Days7 => Some(anchor_ms - 7 * 86_400_000),
             StatsRange::Days30 => Some(anchor_ms - 30 * 86_400_000),
@@ -852,6 +1112,8 @@ enum EditorKind {
 struct RuleEditor {
     kind: EditorKind,
     rule: Rule,
+    /// Currently visible editor tab (all sections are always listed above).
+    tab: EditorTab,
     new_process: String,
     manual_path: String,
     manual_kind: String,
@@ -1107,8 +1369,15 @@ fn exe_texture(
         icons.clear();
     }
     let tex = winicons::extract_exe_icon(path, px).and_then(|ic| {
-        let img = egui::ColorImage::from_rgba_unmultiplied([ic.width as usize, ic.height as usize], &ic.rgba);
-        Some(ctx.load_texture(format!("fg_exe_{:x}", hash_str(&key)), img, egui::TextureOptions::LINEAR))
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [ic.width as usize, ic.height as usize],
+            &ic.rgba,
+        );
+        Some(ctx.load_texture(
+            format!("fg_exe_{:x}", hash_str(&key)),
+            img,
+            egui::TextureOptions::LINEAR,
+        ))
     });
     icons.insert(key, tex.clone());
     tex
@@ -1129,7 +1398,10 @@ fn shield_texture(
         return v.clone();
     }
     let tex = winicons::stock_shield_icon().and_then(|ic| {
-        let img = egui::ColorImage::from_rgba_unmultiplied([ic.width as usize, ic.height as usize], &ic.rgba);
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [ic.width as usize, ic.height as usize],
+            &ic.rgba,
+        );
         Some(ctx.load_texture("fg_uac_shield", img, egui::TextureOptions::LINEAR))
     });
     icons.insert(KEY.to_string(), tex.clone());
@@ -1146,7 +1418,11 @@ fn draw_exe_icon(
 ) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     let radius = (size * 0.22).round().clamp(2.0, 40.0) as u8;
-    ui.painter().rect_filled(rect, CornerRadius::same(radius), Color32::from_rgb(31, 42, 62));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(radius),
+        Color32::from_rgb(31, 42, 62),
+    );
     let tex = exe_texture(icons, ui.ctx(), path, 64);
     if let Some(tex) = tex {
         let r = rect.shrink(size * 0.08);
@@ -1157,7 +1433,11 @@ fn draw_exe_icon(
             Color32::WHITE,
         );
     } else {
-        let name = if path.trim().is_empty() { "?".to_string() } else { proc_short(path) };
+        let name = if path.trim().is_empty() {
+            "?".to_string()
+        } else {
+            proc_short(path)
+        };
         let letter = name
             .chars()
             .find(|c| c.is_alphanumeric())
@@ -1173,7 +1453,8 @@ fn draw_exe_icon(
         ];
         let col = palette[(hash_str(&name) as usize) % palette.len()];
         let r = rect.shrink(size * 0.1);
-        ui.painter().rect_filled(r, CornerRadius::same(radius.saturating_sub(1)), col);
+        ui.painter()
+            .rect_filled(r, CornerRadius::same(radius.saturating_sub(1)), col);
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -1344,8 +1625,16 @@ fn draw_notification_card(
     let ask = item.kind == NotifKind::Ask;
     let accent = if ask { AMBER } else { RED };
     let badge_bg = if ask { AMBER_DARK } else { RED_DARK };
-    let badge_fg = if ask { Color32::from_rgb(253, 230, 138) } else { Color32::from_rgb(254, 226, 226) };
-    let card_bg = if ask { Color32::from_rgb(22, 27, 41) } else { Color32::from_rgb(27, 22, 34) };
+    let badge_fg = if ask {
+        Color32::from_rgb(253, 230, 138)
+    } else {
+        Color32::from_rgb(254, 226, 226)
+    };
+    let card_bg = if ask {
+        Color32::from_rgb(22, 27, 41)
+    } else {
+        Color32::from_rgb(27, 22, 34)
+    };
     {
         let painter = ui.painter();
         painter.rect_filled(card, CornerRadius::same(18), card_bg);
@@ -1366,7 +1655,12 @@ fn draw_notification_card(
             draw_logo(ui, 34.0);
             ui.add_space(1.0);
             ui.label(RichText::new("FileGuard").size(15.5).strong().color(TEXT));
-            ui.label(RichText::new("ЗАЩИТА ФАЙЛОВ").size(9.5).strong().color(Color32::from_rgb(140, 174, 236)));
+            ui.label(
+                RichText::new("ЗАЩИТА ФАЙЛОВ")
+                    .size(9.5)
+                    .strong()
+                    .color(Color32::from_rgb(140, 174, 236)),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let close = egui::Button::new(RichText::new("✕").size(11.5).color(MUTED))
                     .fill(Color32::TRANSPARENT)
@@ -1378,7 +1672,11 @@ fn draw_notification_card(
                 if ui.add_enabled(interactive, close).clicked() {
                     action = Some(NotifAction::Close);
                 }
-                ui.label(RichText::new(short_time(item.timestamp_ms)).size(11.0).color(MUTED));
+                ui.label(
+                    RichText::new(short_time(item.timestamp_ms))
+                        .size(11.0)
+                        .color(MUTED),
+                );
             });
         });
         ui.add_space(8.0);
@@ -1413,12 +1711,20 @@ fn draw_notification_card(
         ui.horizontal(|ui| {
             badge(
                 ui,
-                if ask { "ТРЕБУЕТСЯ РЕШЕНИЕ" } else { "ДОСТУП ЗАБЛОКИРОВАН" },
+                if ask {
+                    "ТРЕБУЕТСЯ РЕШЕНИЕ"
+                } else {
+                    "ДОСТУП ЗАБЛОКИРОВАН"
+                },
                 badge_fg,
                 badge_bg,
             );
             let meta = if item.entries.len() > 1 {
-                format!("объектов: {} · повторов: {}", item.entries.len(), item.count)
+                format!(
+                    "объектов: {} · повторов: {}",
+                    item.entries.len(),
+                    item.count
+                )
             } else if item.count > 1 {
                 format!("повторов: {}", item.count)
             } else {
@@ -1429,21 +1735,28 @@ fn draw_notification_card(
             }
         });
         ui.add_space(2.0);
-        let title = if ask { "Запрос доступа" } else { "Доступ запрещён" };
-        ui.label(
-            RichText::new(title)
-                .size(20.5)
-                .strong()
-                .color(if ask { Color32::from_rgb(253, 230, 138) } else { Color32::from_rgb(254, 202, 202) }),
-        );
+        let title = if ask {
+            "Запрос доступа"
+        } else {
+            "Доступ запрещён"
+        };
+        ui.label(RichText::new(title).size(20.5).strong().color(if ask {
+            Color32::from_rgb(253, 230, 138)
+        } else {
+            Color32::from_rgb(254, 202, 202)
+        }));
         let subtitle = if ask {
             "Приложение запрашивает доступ к защищённым объектам"
         } else {
             match item.reason {
                 FG_REASON_DENY_ALL => "Доступ к объекту запрещён всем приложениям",
-                FG_REASON_NOT_LISTED => "Приложение не входит в список разрешённых для этого правила",
+                FG_REASON_NOT_LISTED => {
+                    "Приложение не входит в список разрешённых для этого правила"
+                }
                 FG_REASON_PROCESS_DENIED => "Приложение внесено в чёрный список этого правила",
-                FG_REASON_NOT_TRUSTED => "Приложение не входит в число доверенных для этого правила",
+                FG_REASON_NOT_TRUSTED => {
+                    "Приложение не входит в число доверенных для этого правила"
+                }
                 _ => "Доступ заблокирован правилом защиты FileGuard",
             }
         };
@@ -1478,9 +1791,13 @@ fn draw_notification_card(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let clear = ui.add_enabled(
                             interactive && !none_checked,
-                            egui::Label::new(RichText::new("Снять").size(10.5).color(ACCENT)).sense(Sense::click()),
+                            egui::Label::new(RichText::new("Снять").size(10.5).color(ACCENT))
+                                .sense(Sense::click()),
                         );
-                        if clear.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if clear
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             for e in item.entries.iter_mut() {
                                 if e.checked {
                                     e.checked = false;
@@ -1490,9 +1807,13 @@ fn draw_notification_card(
                         }
                         let all = ui.add_enabled(
                             interactive && !all_checked,
-                            egui::Label::new(RichText::new("Все").size(10.5).color(ACCENT)).sense(Sense::click()),
+                            egui::Label::new(RichText::new("Все").size(10.5).color(ACCENT))
+                                .sense(Sense::click()),
                         );
-                        if all.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if all
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             for e in item.entries.iter_mut() {
                                 if !e.checked {
                                     e.checked = true;
@@ -1516,8 +1837,10 @@ fn draw_notification_card(
                         let n_rows = item.entries.len();
                         for idx in 0..n_rows {
                             let entry = &mut item.entries[idx];
-                            let (row_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(row_w, NOTIF_ROW_H - 1.0), Sense::hover());
+                            let (row_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(row_w, NOTIF_ROW_H - 1.0),
+                                Sense::hover(),
+                            );
                             let resp = ui.interact(
                                 row_rect,
                                 ui.make_persistent_id(("fg_notif_row", item.uid, idx)),
@@ -1554,7 +1877,11 @@ fn draw_notification_card(
                                     Color32::WHITE,
                                 );
                             } else {
-                                ui.painter().rect_filled(cb, CornerRadius::same(4), Color32::from_rgb(16, 22, 33));
+                                ui.painter().rect_filled(
+                                    cb,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgb(16, 22, 33),
+                                );
                                 ui.painter().rect_stroke(
                                     cb,
                                     CornerRadius::same(4),
@@ -1579,7 +1906,9 @@ fn draw_notification_card(
                                     ui.add_sized(
                                         [58.0, 16.0],
                                         egui::Label::new(
-                                            RichText::new(short_op_name(entry.operation)).size(10.5).color(MUTED),
+                                            RichText::new(short_op_name(entry.operation))
+                                                .size(10.5)
+                                                .color(MUTED),
                                         )
                                         .truncate(),
                                     );
@@ -1588,7 +1917,10 @@ fn draw_notification_card(
                                     ui.add_sized(
                                         [path_w, 18.0],
                                         egui::Label::new(
-                                            RichText::new(&entry.path).size(12.0).strong().color(TEXT),
+                                            RichText::new(&entry.path)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(TEXT),
                                         )
                                         .truncate(),
                                     );
@@ -1649,7 +1981,10 @@ fn draw_notification_card(
                     "Разрешить".to_string()
                 };
                 let allow_enabled = interactive && allow_ok && n_checked > 0;
-                let allow = ui.add_enabled(allow_enabled, allow_button(&allow_label, shield_tex.as_ref(), 12.5));
+                let allow = ui.add_enabled(
+                    allow_enabled,
+                    allow_button(&allow_label, shield_tex.as_ref(), 12.5),
+                );
                 if allow.clicked() {
                     action = Some(NotifAction::AllowPaths);
                 }
@@ -1687,7 +2022,12 @@ fn draw_notification_card(
         };
         let _ = ui.add_sized(
             [ui.available_width(), 14.0],
-            egui::Label::new(RichText::new(hint).size(10.5).color(Color32::from_rgb(110, 124, 146))).truncate(),
+            egui::Label::new(
+                RichText::new(hint)
+                    .size(10.5)
+                    .color(Color32::from_rgb(110, 124, 146)),
+            )
+            .truncate(),
         );
     });
     action
@@ -1729,6 +2069,10 @@ struct FileGuardApp {
     add_chooser: bool,
     editor: Option<RuleEditor>,
     delete_confirm: Option<Rule>,
+    /// True for the separate `--settings` process (no tray/notifications).
+    settings_only: bool,
+    /// Active tab of the separate settings window.
+    settings_tab: SettingsTab,
     // monitoring filters
     ev_proc: String,
     ev_user: String,
@@ -1753,7 +2097,7 @@ struct FileGuardApp {
 }
 
 impl FileGuardApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, settings_only: bool) -> Self {
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
         let (tx, rx) = ipc::spawn_worker(cc.egui_ctx.clone());
@@ -1768,7 +2112,13 @@ impl FileGuardApp {
                 })
                 .unwrap_or(0)
         };
-        let tray = tray::Tray::start(cc.egui_ctx.clone());
+        // The settings window is elevated and transient: it must not add a
+        // second tray icon or pop up notification cards.
+        let tray = if settings_only {
+            None
+        } else {
+            tray::Tray::start(cc.egui_ctx.clone())
+        };
         apply_dwm_corners(main_hwnd, false);
         Self {
             tx,
@@ -1797,6 +2147,8 @@ impl FileGuardApp {
             add_chooser: false,
             editor: None,
             delete_confirm: None,
+            settings_only,
+            settings_tab: SettingsTab::Protection,
             ev_proc: String::new(),
             ev_user: String::new(),
             ev_path: String::new(),
@@ -1845,11 +2197,9 @@ impl FileGuardApp {
                 ctx.request_repaint();
             }
             tray::ACTION_SETTINGS => {
-                self.page = Page::Settings;
-                if let Some(t) = &self.tray {
-                    t.show_main_window();
-                }
-                ctx.request_repaint();
+                // Settings open in a separate elevated window rather than as
+                // another page of the main window.
+                self.open_settings_window();
             }
             _ => {}
         }
@@ -1927,12 +2277,17 @@ impl FileGuardApp {
             if !rect.is_positive() {
                 continue;
             }
-            let resp = ui.interact(rect, egui::Id::unique(("fg_resize_zone", name)), Sense::drag());
+            let resp = ui.interact(
+                rect,
+                egui::Id::unique(("fg_resize_zone", name)),
+                Sense::drag(),
+            );
             if resp.hovered() || resp.is_pointer_button_down_on() {
                 ui.ctx().set_cursor_icon(cursor);
             }
             if primary_pressed && resp.is_pointer_button_down_on() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                ui.ctx()
+                    .send_viewport_cmd(ViewportCommand::BeginResize(dir));
             }
         }
     }
@@ -1941,7 +2296,9 @@ impl FileGuardApp {
     /// draggable area in the middle and minimize / maximize / close buttons on
     /// the right. Double-clicking the bar toggles maximization.
     fn title_bar(&mut self, root: &mut Ui) {
-        let maximized = root.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let maximized = root
+            .ctx()
+            .input(|i| i.viewport().maximized.unwrap_or(false));
         let mut min_clicked = false;
         let mut max_clicked = false;
         let mut close_clicked = false;
@@ -1957,7 +2314,11 @@ impl FileGuardApp {
                 let full = ui.max_rect();
                 let painter = ui.painter().clone();
                 painter.rect_filled(full, CornerRadius::ZERO, TITLEBAR_BG);
-                painter.hline(full.x_range(), full.bottom() - 0.5, Stroke::new(1.0, TITLEBAR_LINE));
+                painter.hline(
+                    full.x_range(),
+                    full.bottom() - 0.5,
+                    Stroke::new(1.0, TITLEBAR_LINE),
+                );
 
                 // Left: emblem (20 px) + "FileGuard" + muted subtitle.
                 let logo = Rect::from_min_size(
@@ -2000,7 +2361,11 @@ impl FileGuardApp {
                     egui::pos2(full.right() - CAPTION_BTN_W * 3.0, full.bottom()),
                 );
                 if drag_rect.is_positive() {
-                    let resp = ui.interact(drag_rect, egui::Id::unique("fg_titlebar_drag"), Sense::click_and_drag());
+                    let resp = ui.interact(
+                        drag_rect,
+                        egui::Id::unique("fg_titlebar_drag"),
+                        Sense::click_and_drag(),
+                    );
                     if resp.double_clicked() {
                         toggle_maximize = true;
                     }
@@ -2042,6 +2407,15 @@ impl FileGuardApp {
         self.action_msg = Some((ok, text.into(), Instant::now()));
     }
 
+    /// Opens the separate settings window with administrator rights (UAC
+    /// prompt). The settings process is started with `--settings` and does
+    /// not embed into the main window.
+    fn open_settings_window(&mut self) {
+        if let Err(e) = launch_settings_elevated() {
+            self.note(false, e);
+        }
+    }
+
     fn apply_snapshot(&mut self, s: Snapshot) {
         // keep the settings form in sync when the stored settings change
         let cur = (s.settings.protection_enabled, s.settings.retention_days);
@@ -2051,10 +2425,13 @@ impl FileGuardApp {
         }
 
         if let Some(r) = s.op_result.clone() {
-            let ok_msg = self
-                .op_success
-                .remove(&r.op)
-                .unwrap_or_else(|| if r.ok { "Операция выполнена".to_string() } else { String::new() });
+            let ok_msg = self.op_success.remove(&r.op).unwrap_or_else(|| {
+                if r.ok {
+                    "Операция выполнена".to_string()
+                } else {
+                    String::new()
+                }
+            });
             let mut handled = false;
             let mut close_editor = false;
             if let Some(ed) = self.editor.as_mut() {
@@ -2174,7 +2551,12 @@ impl FileGuardApp {
             if n.leaving.is_some() {
                 continue;
             }
-            let same = (n.rule_id, n.process.to_ascii_lowercase(), n.reason, n.kind == NotifKind::Ask) == key;
+            let same = (
+                n.rule_id,
+                n.process.to_ascii_lowercase(),
+                n.reason,
+                n.kind == NotifKind::Ask,
+            ) == key;
             if same {
                 if !n.event_ids.contains(&ev.id) && n.event_ids.len() < NOTIF_MAX_ENTRIES * 4 {
                     n.event_ids.push(ev.id);
@@ -2244,7 +2626,11 @@ impl FileGuardApp {
         let rule = rules.iter().find(|r| r.id == ev.rule_id);
         self.notifs.push(NotifItem {
             uid: self.notif_uid,
-            kind: if ask { NotifKind::Ask } else { NotifKind::Denied },
+            kind: if ask {
+                NotifKind::Ask
+            } else {
+                NotifKind::Denied
+            },
             rule_id: ev.rule_id,
             process: ev.process.clone(),
             pid: ev.pid,
@@ -2278,8 +2664,13 @@ impl FileGuardApp {
     /// Applies an action chosen in the main window's pending list.
     fn handle_event_action(&mut self, ev: &EventRecord, action: NotifAction, rules: &[Rule]) {
         let mode = rules.iter().find(|r| r.id == ev.rule_id).map(|r| r.mode);
-        let (allow_ok, deny_ok, _, _) =
-            notif_button_flags(self.can_manage(), self.snap.connected, &ev.process, mode, true);
+        let (allow_ok, deny_ok, _, _) = notif_button_flags(
+            self.can_manage(),
+            self.snap.connected,
+            &ev.process,
+            mode,
+            true,
+        );
         match action {
             NotifAction::Allow if allow_ok => {
                 // A prompt is answered per object: the requested object is
@@ -2297,7 +2688,11 @@ impl FileGuardApp {
             }
             NotifAction::Blacklist if deny_ok => {
                 let op = self.begin_op("Приложение добавлено в чёрный список");
-                self.send(Command::BlacklistProcess { op, rule_id: ev.rule_id, process: ev.process.clone() });
+                self.send(Command::BlacklistProcess {
+                    op,
+                    rule_id: ev.rule_id,
+                    process: ev.process.clone(),
+                });
             }
             NotifAction::KeepBlocked => {
                 let op = self.begin_op("Блокировка оставлена");
@@ -2310,15 +2705,24 @@ impl FileGuardApp {
     /// Applies an action chosen in a notification card.
     fn apply_notif_action(&mut self, item: &NotifItem, action: NotifAction) {
         let ask = item.kind == NotifKind::Ask;
-        let (allow_ok, deny_ok, _, _) =
-            notif_button_flags(self.can_manage(), self.snap.connected, &item.process, item.rule_mode, ask);
+        let (allow_ok, deny_ok, _, _) = notif_button_flags(
+            self.can_manage(),
+            self.snap.connected,
+            &item.process,
+            item.rule_mode,
+            ask,
+        );
         match action {
             NotifAction::AllowPaths if allow_ok => {
                 let paths = item.checked_paths();
                 if paths.is_empty() {
                     return;
                 }
-                let ack_ids = if item.kind == NotifKind::Ask { item.event_ids.clone() } else { Vec::new() };
+                let ack_ids = if item.kind == NotifKind::Ask {
+                    item.event_ids.clone()
+                } else {
+                    Vec::new()
+                };
                 let unchecked = item.entries.len().saturating_sub(paths.len());
                 let msg = if unchecked > 0 {
                     "Отмеченные объекты разрешены, остальные остаются заблокированы"
@@ -2338,7 +2742,11 @@ impl FileGuardApp {
             }
             NotifAction::Blacklist if deny_ok => {
                 let op = self.begin_op("Приложение добавлено в чёрный список");
-                self.send(Command::BlacklistProcess { op, rule_id: item.rule_id, process: item.process.clone() });
+                self.send(Command::BlacklistProcess {
+                    op,
+                    rule_id: item.rule_id,
+                    process: item.process.clone(),
+                });
             }
             NotifAction::KeepBlocked => {
                 if item.kind == NotifKind::Ask {
@@ -2366,9 +2774,21 @@ impl FileGuardApp {
         EventFilter {
             from_ms: None,
             to_ms: None,
-            process: if proc.is_empty() { None } else { Some(proc.to_string()) },
-            path: if path.is_empty() { None } else { Some(path.to_string()) },
-            user: if user.is_empty() { None } else { Some(user.to_string()) },
+            process: if proc.is_empty() {
+                None
+            } else {
+                Some(proc.to_string())
+            },
+            path: if path.is_empty() {
+                None
+            } else {
+                Some(path.to_string())
+            },
+            user: if user.is_empty() {
+                None
+            } else {
+                Some(user.to_string())
+            },
             operation: self.ev_op,
             decision: self.ev_decision,
             rule_id: self.ev_rule,
@@ -2407,6 +2827,7 @@ impl FileGuardApp {
         self.editor = Some(RuleEditor {
             kind: EditorKind::New,
             rule,
+            tab: EditorTab::General,
             new_process: String::new(),
             manual_path: String::new(),
             manual_kind: "folder".to_string(),
@@ -2423,6 +2844,7 @@ impl FileGuardApp {
             self.editor = Some(RuleEditor {
                 kind: EditorKind::Edit(rule.id),
                 rule,
+                tab: EditorTab::General,
                 new_process: String::new(),
                 manual_path: String::new(),
                 manual_kind: "folder".to_string(),
@@ -2444,6 +2866,7 @@ impl FileGuardApp {
 
     fn top_bar(&mut self, root: &mut Ui) {
         let snap = self.snap.clone();
+        let shield = shield_texture(&mut self.exe_icons, root.ctx());
         let panel = egui::Panel::top("fg_top")
             .resizable(false)
             .show_separator_line(false)
@@ -2466,6 +2889,15 @@ impl FileGuardApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(accent_button("+ Добавить защиту")).clicked() {
                             self.add_chooser = true;
+                        }
+                        if ui
+                            .add(shielded_button("Настройки", shield.as_ref(), false))
+                            .on_hover_text(
+                                "Открыть отдельное окно настроек от имени администратора (потребуется подтверждение UAC)",
+                            )
+                            .clicked()
+                        {
+                            self.open_settings_window();
                         }
                         if let Some(t) = &snap.updated {
                             ui.add_space(2.0);
@@ -2530,7 +2962,11 @@ impl FileGuardApp {
         egui::Panel::left("fg_nav")
             .resizable(false)
             .exact_size(226.0)
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(12, 14)))
+            .frame(
+                Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(12, 14)),
+            )
             .show(root, |ui| {
                 ui.add_space(2.0);
                 // Reserve a fixed strip for the footer so the navigation list
@@ -2541,85 +2977,108 @@ impl FileGuardApp {
                     .max_height(nav_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for page in Page::ALL {
-                    let selected = self.page == page;
-                    let id = egui::Id::unique(("fg_nav_item", page.title()));
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), Sense::click());
-                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    let hover_t = ui.ctx().animate_bool_with_time(
-                        id.with("hover"),
-                        resp.hovered() && !selected,
-                        0.14,
-                    );
-                    let sel_t = ui.ctx().animate_bool_with_time(id.with("selected"), selected, 0.18);
-                    let pressed = resp.is_pointer_button_down_on();
-                    let painter = ui.painter();
-                    if hover_t > 0.001 {
-                        painter.rect_filled(
-                            rect,
-                            CornerRadius::same(8),
-                            fade_color(Color32::from_rgb(34, 47, 69), hover_t),
-                        );
-                    }
-                    if sel_t > 0.001 {
-                        if pressed {
-                            painter.rect_filled(
-                                rect,
-                                CornerRadius::same(8),
-                                fade_color(Color32::from_rgb(24, 46, 84), sel_t),
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for page in Page::ALL {
+                            let selected = self.page == page;
+                            let id = egui::Id::unique(("fg_nav_item", page.title()));
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 44.0),
+                                Sense::click(),
                             );
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            let hover_t = ui.ctx().animate_bool_with_time(
+                                id.with("hover"),
+                                resp.hovered() && !selected,
+                                0.14,
+                            );
+                            let sel_t = ui.ctx().animate_bool_with_time(
+                                id.with("selected"),
+                                selected,
+                                0.18,
+                            );
+                            let pressed = resp.is_pointer_button_down_on();
+                            let painter = ui.painter();
+                            if hover_t > 0.001 {
+                                painter.rect_filled(
+                                    rect,
+                                    CornerRadius::same(8),
+                                    fade_color(Color32::from_rgb(34, 47, 69), hover_t),
+                                );
+                            }
+                            if sel_t > 0.001 {
+                                if pressed {
+                                    painter.rect_filled(
+                                        rect,
+                                        CornerRadius::same(8),
+                                        fade_color(Color32::from_rgb(24, 46, 84), sel_t),
+                                    );
+                                }
+                                painter.rect_filled(
+                                    rect,
+                                    CornerRadius::same(8),
+                                    fade_color(ACCENT_DARK, sel_t),
+                                );
+                                painter.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(8),
+                                    Stroke::new(1.0, fade_color(ACCENT, sel_t)),
+                                    StrokeKind::Inside,
+                                );
+                                // Active-page indicator bar on the left edge.
+                                let bar = Rect::from_min_max(
+                                    egui::pos2(rect.left() + 1.0, rect.top() + 10.0),
+                                    egui::pos2(rect.left() + 4.0, rect.bottom() - 10.0),
+                                );
+                                painter.rect_filled(
+                                    bar,
+                                    CornerRadius::same(2),
+                                    fade_color(ACCENT, sel_t),
+                                );
+                            }
+                            let title_col = mix_color(TEXT, Color32::WHITE, sel_t);
+                            let hint_col =
+                                mix_color(MUTED, Color32::from_rgb(190, 212, 250), sel_t);
+                            let tx = rect.left() + 14.0;
+                            painter.text(
+                                egui::pos2(tx, rect.top() + 5.0),
+                                Align2::LEFT_TOP,
+                                page.title(),
+                                FontId::proportional(14.0),
+                                title_col,
+                            );
+                            painter.text(
+                                egui::pos2(tx, rect.top() + 23.0),
+                                Align2::LEFT_TOP,
+                                page.hint(),
+                                FontId::proportional(10.5),
+                                hint_col,
+                            );
+                            if resp.clicked() {
+                                self.page = page;
+                            }
+                            ui.add_space(2.0);
                         }
-                        painter.rect_filled(rect, CornerRadius::same(8), fade_color(ACCENT_DARK, sel_t));
-                        painter.rect_stroke(
-                            rect,
-                            CornerRadius::same(8),
-                            Stroke::new(1.0, fade_color(ACCENT, sel_t)),
-                            StrokeKind::Inside,
-                        );
-                        // Active-page indicator bar on the left edge.
-                        let bar = Rect::from_min_max(
-                            egui::pos2(rect.left() + 1.0, rect.top() + 10.0),
-                            egui::pos2(rect.left() + 4.0, rect.bottom() - 10.0),
-                        );
-                        painter.rect_filled(bar, CornerRadius::same(2), fade_color(ACCENT, sel_t));
-                    }
-                    let title_col = mix_color(TEXT, Color32::WHITE, sel_t);
-                    let hint_col = mix_color(MUTED, Color32::from_rgb(190, 212, 250), sel_t);
-                    let tx = rect.left() + 14.0;
-                    painter.text(
-                        egui::pos2(tx, rect.top() + 5.0),
-                        Align2::LEFT_TOP,
-                        page.title(),
-                        FontId::proportional(14.0),
-                        title_col,
-                    );
-                    painter.text(
-                        egui::pos2(tx, rect.top() + 23.0),
-                        Align2::LEFT_TOP,
-                        page.hint(),
-                        FontId::proportional(10.5),
-                        hint_col,
-                    );
-                    if resp.clicked() {
-                        self.page = page;
-                    }
-                    ui.add_space(2.0);
-                }
                     });
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(2.0);
                     ui.label(RichText::new("Хранилище защищено").size(11.5).color(GREEN));
-                    ui.label(RichText::new("(SYSTEM, Администраторы)").size(10.5).color(MUTED));
+                    ui.label(
+                        RichText::new("(SYSTEM, Администраторы)")
+                            .size(10.5)
+                            .color(MUTED),
+                    );
                     ui.add_space(8.0);
                     let ver = if snap.info.version.is_empty() {
                         env!("CARGO_PKG_VERSION").to_string()
                     } else {
                         snap.info.version.clone()
                     };
-                    ui.label(RichText::new(format!("FileGuard {ver}")).size(11.5).color(MUTED));
+                    ui.label(
+                        RichText::new(format!("FileGuard {ver}"))
+                            .size(11.5)
+                            .color(MUTED),
+                    );
                 });
             });
     }
@@ -2674,8 +3133,22 @@ impl FileGuardApp {
                             Page::Monitoring => self.page_monitoring(ui),
                             Page::Stats => self.page_stats(ui),
                             Page::Audit => self.page_audit(ui),
-                            Page::Settings => self.page_settings(ui),
                         }
+                        ui.add_space(18.0);
+                    });
+            });
+    }
+
+    fn settings_root(&mut self, root: &mut Ui) {
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(18)))
+            .show(root, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("fg_settings_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.page_settings(ui);
                         ui.add_space(18.0);
                     });
             });
@@ -2700,7 +3173,11 @@ impl FileGuardApp {
     fn page_overview(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
         let ov = &snap.overview;
-        page_header(ui, "Обзор", "Состояние защиты, драйвера и последние события журнала");
+        page_header(
+            ui,
+            "Обзор",
+            "Состояние защиты, драйвера и последние события журнала",
+        );
 
         if !ov.pending.is_empty() {
             self.pending_card(ui);
@@ -2708,10 +3185,34 @@ impl FileGuardApp {
         }
 
         ui.columns(4, |cols| {
-            stat_card(&mut cols[0], "Правил защиты", &format!("{} / {}", ov.enabled_rules, ov.total_rules), "включено / всего", ACCENT);
-            stat_card(&mut cols[1], "Защищённых объектов", &ov.protected_paths.to_string(), "файлов, папок и дисков", CYAN);
-            stat_card(&mut cols[2], "Заблокировано", &fmt_num(ov.events_blocked), "событий в журнале", RED);
-            stat_card(&mut cols[3], "Разрешено", &fmt_num(ov.events_allowed), "событий в журнале", GREEN);
+            stat_card(
+                &mut cols[0],
+                "Правил защиты",
+                &format!("{} / {}", ov.enabled_rules, ov.total_rules),
+                "включено / всего",
+                ACCENT,
+            );
+            stat_card(
+                &mut cols[1],
+                "Защищённых объектов",
+                &ov.protected_paths.to_string(),
+                "файлов, папок и дисков",
+                CYAN,
+            );
+            stat_card(
+                &mut cols[2],
+                "Заблокировано",
+                &fmt_num(ov.events_blocked),
+                "событий в журнале",
+                RED,
+            );
+            stat_card(
+                &mut cols[3],
+                "Разрешено",
+                &fmt_num(ov.events_allowed),
+                "событий в журнале",
+                GREEN,
+            );
         });
         ui.add_space(12.0);
 
@@ -2808,10 +3309,17 @@ impl FileGuardApp {
         let can_manage = snap.connected && snap.info.can_manage;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                page_header(ui, "Защищённые файлы", "Все объекты, включённые в правила защиты: файлы, папки и целые диски");
+                page_header(
+                    ui,
+                    "Защищённые файлы",
+                    "Все объекты, включённые в правила защиты: файлы, папки и целые диски",
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if ui.add_enabled(can_manage, accent_button("+ Добавить защиту")).clicked() {
+                if ui
+                    .add_enabled(can_manage, accent_button("+ Добавить защиту"))
+                    .clicked()
+                {
                     self.add_chooser = true;
                 }
             });
@@ -2828,15 +3336,34 @@ impl FileGuardApp {
         let disks = rows.iter().filter(|(k, _, _)| k == "disk").count();
 
         ui.horizontal(|ui| {
-            badge(ui, &format!("ФАЙЛЫ: {files}"), CYAN, Color32::from_rgb(14, 62, 86));
+            badge(
+                ui,
+                &format!("ФАЙЛЫ: {files}"),
+                CYAN,
+                Color32::from_rgb(14, 62, 86),
+            );
             badge(ui, &format!("ПАПКИ: {folders}"), AMBER, AMBER_DARK);
-            badge(ui, &format!("ДИСКИ: {disks}"), VIOLET, Color32::from_rgb(55, 42, 100));
-            badge(ui, &format!("ПРАВИЛ: {}", snap.rules.len()), Color32::from_rgb(190, 212, 250), ACCENT_DARK);
+            badge(
+                ui,
+                &format!("ДИСКИ: {disks}"),
+                VIOLET,
+                Color32::from_rgb(55, 42, 100),
+            );
+            badge(
+                ui,
+                &format!("ПРАВИЛ: {}", snap.rules.len()),
+                Color32::from_rgb(190, 212, 250),
+                ACCENT_DARK,
+            );
         });
         ui.add_space(10.0);
 
         if rows.is_empty() {
-            empty_state(ui, "Под защитой пока ничего нет", "Нажмите «+ Добавить защиту», чтобы защитить файл, папку или целый диск.");
+            empty_state(
+                ui,
+                "Под защитой пока ничего нет",
+                "Нажмите «+ Добавить защиту», чтобы защитить файл, папку или целый диск.",
+            );
             return;
         }
 
@@ -2847,15 +3374,22 @@ impl FileGuardApp {
                 ui.horizontal(|ui| {
                     badge(ui, kind_name(kind), kfg, kbg);
                     let r = ui.add(
-                        egui::Label::new(RichText::new(path).size(15.0).strong().color(TEXT)).truncate(),
+                        egui::Label::new(RichText::new(path).size(15.0).strong().color(TEXT))
+                            .truncate(),
                     );
                     let _ = r.on_hover_text(path);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let can_edit = snap.connected && snap.info.can_manage;
-                        if ui.add_enabled(can_edit, ghost_button("Изменить правило")).clicked() {
+                        if ui
+                            .add_enabled(can_edit, ghost_button("Изменить правило"))
+                            .clicked()
+                        {
                             self.open_editor_for_rule(rule.id);
                         }
-                        if ui.add_enabled(can_edit, ghost_button("Открыть список")).clicked() {
+                        if ui
+                            .add_enabled(can_edit, ghost_button("Открыть список"))
+                            .clicked()
+                        {
                             self.rules_search = rule.name.clone();
                             self.page = Page::Rules;
                         }
@@ -2864,7 +3398,11 @@ impl FileGuardApp {
                 ui.add_space(4.0);
                 let (mfg, mbg) = mode_color(rule.mode);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("Правило: {}", rule.name)).size(12.5).color(TEXT));
+                    ui.label(
+                        RichText::new(format!("Правило: {}", rule.name))
+                            .size(12.5)
+                            .color(TEXT),
+                    );
                     badge(ui, mode_name(rule.mode), mfg, mbg);
                     if rule.enabled {
                         badge(ui, "ВКЛЮЧЕНО", GREEN, GREEN_DARK);
@@ -2872,7 +3410,12 @@ impl FileGuardApp {
                         badge(ui, "ОТКЛЮЧЕНО", MUTED, Color32::from_rgb(45, 55, 72));
                     }
                     if rule.recursive {
-                        badge(ui, "РЕКУРСИВНО", Color32::from_rgb(190, 212, 250), ACCENT_DARK);
+                        badge(
+                            ui,
+                            "РЕКУРСИВНО",
+                            Color32::from_rgb(190, 212, 250),
+                            ACCENT_DARK,
+                        );
                     } else {
                         badge(ui, "БЕЗ ВЛОЖЕННОСТИ", MUTED, Color32::from_rgb(45, 55, 72));
                     }
@@ -2889,7 +3432,11 @@ impl FileGuardApp {
                     } else {
                         rule.processes.join("; ")
                     };
-                    ui.label(RichText::new(format!("Процессы: {procs}")).size(12.0).color(MUTED));
+                    ui.label(
+                        RichText::new(format!("Процессы: {procs}"))
+                            .size(12.0)
+                            .color(MUTED),
+                    );
                 }
                 if !rule.processes_deny.is_empty() {
                     ui.label(
@@ -2912,10 +3459,20 @@ impl FileGuardApp {
         let snap = self.snap.clone();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                page_header(ui, "Правила доступа", "Режимы доступа, операции и списки приложений для защищённых объектов");
+                page_header(
+                    ui,
+                    "Правила доступа",
+                    "Режимы доступа, операции и списки приложений для защищённых объектов",
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if ui.add_enabled(snap.connected && snap.info.can_manage, accent_button("+ Добавить правило")).clicked() {
+                if ui
+                    .add_enabled(
+                        snap.connected && snap.info.can_manage,
+                        accent_button("+ Добавить правило"),
+                    )
+                    .clicked()
+                {
                     self.open_editor_new(None);
                 }
             });
@@ -2923,7 +3480,11 @@ impl FileGuardApp {
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Поиск:").size(12.5).color(MUTED));
-            ui.add(egui::TextEdit::singleline(&mut self.rules_search).hint_text("название правила или путь").desired_width(320.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.rules_search)
+                    .hint_text("название правила или путь")
+                    .desired_width(320.0),
+            );
             if !self.rules_search.is_empty() && ui.button("Сбросить").clicked() {
                 self.rules_search.clear();
             }
@@ -2931,7 +3492,11 @@ impl FileGuardApp {
         ui.add_space(10.0);
 
         if snap.rules.is_empty() {
-            empty_state(ui, "Правил защиты нет", "Добавьте правило доступа или нажмите «+ Добавить защиту» вверху окна.");
+            empty_state(
+                ui,
+                "Правил защиты нет",
+                "Добавьте правило доступа или нажмите «+ Добавить защиту» вверху окна.",
+            );
             return;
         }
 
@@ -2942,7 +3507,11 @@ impl FileGuardApp {
                 let hay = format!(
                     "{} {} {} {} {}",
                     rule.name.to_lowercase(),
-                    rule.paths.iter().map(|p| p.path.to_lowercase()).collect::<Vec<_>>().join(" "),
+                    rule.paths
+                        .iter()
+                        .map(|p| p.path.to_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(" "),
                     rule.processes.join(" ").to_lowercase(),
                     rule.processes_deny.join(" ").to_lowercase(),
                     rule.exceptions
@@ -2963,19 +3532,35 @@ impl FileGuardApp {
                 ui.horizontal(|ui| {
                     let mut enabled = rule.enabled;
                     if ui
-                        .add_enabled(snap.connected && snap.info.can_manage, egui::Checkbox::without_text(&mut enabled))
+                        .add_enabled(
+                            snap.connected && snap.info.can_manage,
+                            egui::Checkbox::without_text(&mut enabled),
+                        )
                         .on_hover_text("Включить / отключить правило")
                         .changed()
                     {
-                        let op = self.begin_op(if enabled { "Правило включено" } else { "Правило отключено" });
-                        self.send(Command::SetRuleEnabled { op, id: rule.id, enabled });
+                        let op = self.begin_op(if enabled {
+                            "Правило включено"
+                        } else {
+                            "Правило отключено"
+                        });
+                        self.send(Command::SetRuleEnabled {
+                            op,
+                            id: rule.id,
+                            enabled,
+                        });
                     }
                     ui.label(RichText::new(&rule.name).size(16.0).strong().color(TEXT));
                     badge(ui, mode_name(rule.mode), mfg, mbg);
                     if !rule.enabled {
                         badge(ui, "ОТКЛЮЧЕНО", MUTED, Color32::from_rgb(45, 55, 72));
                     }
-                    badge(ui, &format!("ID {}", rule.id), MUTED, Color32::from_rgb(38, 48, 66));
+                    badge(
+                        ui,
+                        &format!("ID {}", rule.id),
+                        MUTED,
+                        Color32::from_rgb(38, 48, 66),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let can = snap.connected && snap.info.can_manage;
                         if ui.add_enabled(can, danger_button("Удалить")).clicked() {
@@ -2988,103 +3573,122 @@ impl FileGuardApp {
                 });
                 ui.add_space(6.0);
 
-                ui.label(RichText::new(mode_description(rule.mode)).size(12.0).color(MUTED));
+                ui.label(
+                    RichText::new(mode_description(rule.mode))
+                        .size(12.0)
+                        .color(MUTED),
+                );
                 ui.add_space(6.0);
 
-                egui::Grid::new(("rule_grid", rule.id)).num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Операции").size(12.5).color(MUTED));
-                    ui.horizontal_wrapped(|ui| {
-                        for (bit, name) in ACCESS_ITEMS {
-                            let on = rule.access_mask & bit != 0;
-                            if on {
-                                badge(ui, name, Color32::from_rgb(205, 225, 255), ACCENT_DARK);
+                egui::Grid::new(("rule_grid", rule.id))
+                    .num_columns(2)
+                    .spacing([14.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Операции").size(12.5).color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            for (bit, name) in ACCESS_ITEMS {
+                                let on = rule.access_mask & bit != 0;
+                                if on {
+                                    badge(ui, name, Color32::from_rgb(205, 225, 255), ACCENT_DARK);
+                                }
                             }
-                        }
-                        if rule.access_mask == 0 {
-                            ui.label(RichText::new("—").color(MUTED));
-                        }
-                    });
-                    ui.end_row();
+                            if rule.access_mask == 0 {
+                                ui.label(RichText::new("—").color(MUTED));
+                            }
+                        });
+                        ui.end_row();
 
-                    ui.label(RichText::new("Объекты").size(12.5).color(MUTED));
-                    ui.horizontal_wrapped(|ui| {
-                        for p in &rule.paths {
-                            let (kfg, kbg) = kind_color(&p.kind);
-                            badge(ui, kind_name(&p.kind), kfg, kbg);
-                            ui.label(RichText::new(&p.path).size(12.5).color(TEXT));
-                            ui.add_space(6.0);
-                        }
-                    });
-                    ui.end_row();
+                        ui.label(RichText::new("Объекты").size(12.5).color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            for p in &rule.paths {
+                                let (kfg, kbg) = kind_color(&p.kind);
+                                badge(ui, kind_name(&p.kind), kfg, kbg);
+                                ui.label(RichText::new(&p.path).size(12.5).color(TEXT));
+                                ui.add_space(6.0);
+                            }
+                        });
+                        ui.end_row();
 
-                    if rule.mode != FG_MODE_DENY_ALL {
-                        ui.label(RichText::new("Процессы").size(12.5).color(MUTED));
-                        if rule.processes.is_empty() {
-                            ui.label(RichText::new("список не задан").size(12.5).color(MUTED));
-                        } else {
+                        if rule.mode != FG_MODE_DENY_ALL {
+                            ui.label(RichText::new("Процессы").size(12.5).color(MUTED));
+                            if rule.processes.is_empty() {
+                                ui.label(RichText::new("список не задан").size(12.5).color(MUTED));
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    for p in &rule.processes {
+                                        badge(ui, p, TEXT, Color32::from_rgb(40, 52, 72));
+                                    }
+                                });
+                            }
+                            ui.end_row();
+                        }
+
+                        if !rule.processes_deny.is_empty() {
+                            ui.label(RichText::new("Чёрный список").size(12.5).color(MUTED));
                             ui.horizontal_wrapped(|ui| {
-                                for p in &rule.processes {
-                                    badge(ui, p, TEXT, Color32::from_rgb(40, 52, 72));
+                                for p in &rule.processes_deny {
+                                    badge(
+                                        ui,
+                                        p,
+                                        Color32::from_rgb(254, 202, 202),
+                                        Color32::from_rgb(127, 29, 29),
+                                    );
                                 }
                             });
+                            ui.end_row();
                         }
-                        ui.end_row();
-                    }
 
-                    if !rule.processes_deny.is_empty() {
-                        ui.label(RichText::new("Чёрный список").size(12.5).color(MUTED));
-                        ui.horizontal_wrapped(|ui| {
-                            for p in &rule.processes_deny {
-                                badge(ui, p, Color32::from_rgb(254, 202, 202), Color32::from_rgb(127, 29, 29));
-                            }
-                        });
-                        ui.end_row();
-                    }
-
-                    if !rule.exceptions.is_empty() {
-                        let mut profile_procs: Vec<&str> = Vec::new();
-                        for ex in &rule.exceptions {
-                            if !profile_procs.iter().any(|p| editor_proc_overlap(p, &ex.process)) {
-                                profile_procs.push(&ex.process);
-                            }
-                        }
-                        ui.label(RichText::new("Профили доступа").size(12.5).color(MUTED));
-                        ui.horizontal_wrapped(|ui| {
-                            for proc_name in profile_procs {
-                                let paths: Vec<&str> = rule
-                                    .exceptions
+                        if !rule.exceptions.is_empty() {
+                            let mut profile_procs: Vec<&str> = Vec::new();
+                            for ex in &rule.exceptions {
+                                if !profile_procs
                                     .iter()
-                                    .filter(|ex| editor_proc_overlap(&ex.process, proc_name))
-                                    .map(|ex| ex.path.as_str())
-                                    .collect();
-                                badge(
-                                    ui,
-                                    &format!("{} → {}", proc_name, paths.join(", ")),
-                                    Color32::from_rgb(220, 252, 231),
-                                    Color32::from_rgb(22, 78, 58),
-                                );
+                                    .any(|p| editor_proc_overlap(p, &ex.process))
+                                {
+                                    profile_procs.push(&ex.process);
+                                }
                             }
-                        });
-                        ui.end_row();
-                    }
+                            ui.label(RichText::new("Профили доступа").size(12.5).color(MUTED));
+                            ui.horizontal_wrapped(|ui| {
+                                for proc_name in profile_procs {
+                                    let paths: Vec<&str> = rule
+                                        .exceptions
+                                        .iter()
+                                        .filter(|ex| editor_proc_overlap(&ex.process, proc_name))
+                                        .map(|ex| ex.path.as_str())
+                                        .collect();
+                                    badge(
+                                        ui,
+                                        &format!("{} → {}", proc_name, paths.join(", ")),
+                                        Color32::from_rgb(220, 252, 231),
+                                        Color32::from_rgb(22, 78, 58),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+                        }
 
-                    ui.label(RichText::new("Область").size(12.5).color(MUTED));
-                    ui.label(
-                        RichText::new(if rule.recursive {
-                            "рекурсивно: сама папка и все вложенные объекты"
-                        } else {
-                            "без вложенности: только указанный объект"
-                        })
-                        .size(12.5)
-                        .color(TEXT),
-                    );
-                    ui.end_row();
-                });
+                        ui.label(RichText::new("Область").size(12.5).color(MUTED));
+                        ui.label(
+                            RichText::new(if rule.recursive {
+                                "рекурсивно: сама папка и все вложенные объекты"
+                            } else {
+                                "без вложенности: только указанный объект"
+                            })
+                            .size(12.5)
+                            .color(TEXT),
+                        );
+                        ui.end_row();
+                    });
             });
             ui.add_space(8.0);
         }
         if shown == 0 {
-            ui.label(RichText::new("Правила по запросу не найдены").size(13.0).color(MUTED));
+            ui.label(
+                RichText::new("Правила по запросу не найдены")
+                    .size(13.0)
+                    .color(MUTED),
+            );
         }
     }
 
@@ -3094,7 +3698,11 @@ impl FileGuardApp {
 
     fn page_monitoring(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
-        page_header(ui, "Мониторинг", "Журнал обращений к защищённым объектам: кто, что и когда запрашивал");
+        page_header(
+            ui,
+            "Мониторинг",
+            "Журнал обращений к защищённым объектам: кто, что и когда запрашивал",
+        );
 
         if snap.connected && !snap.overview.pending.is_empty() {
             self.pending_card(ui);
@@ -3105,13 +3713,25 @@ impl FileGuardApp {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Приложение:").size(12.5).color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.ev_proc).hint_text("cmd.exe или часть пути").desired_width(160.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ev_proc)
+                        .hint_text("cmd.exe или часть пути")
+                        .desired_width(160.0),
+                );
                 ui.add_space(6.0);
                 ui.label(RichText::new("Пользователь:").size(12.5).color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.ev_user).hint_text("user, SYSTEM").desired_width(130.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ev_user)
+                        .hint_text("user, SYSTEM")
+                        .desired_width(130.0),
+                );
                 ui.add_space(6.0);
                 ui.label(RichText::new("Объект:").size(12.5).color(MUTED));
-                ui.add(egui::TextEdit::singleline(&mut self.ev_path).hint_text("часть пути").desired_width(180.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ev_path)
+                        .hint_text("часть пути")
+                        .desired_width(180.0),
+                );
                 ui.add_space(6.0);
                 ui.label(RichText::new("Решение:").size(12.5).color(MUTED));
                 egui::ComboBox::from_id_salt("ev_decision")
@@ -3123,8 +3743,16 @@ impl FileGuardApp {
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.ev_decision, None, "Все");
-                        ui.selectable_value(&mut self.ev_decision, Some(FG_DECISION_ALLOW), "Разрешено");
-                        ui.selectable_value(&mut self.ev_decision, Some(FG_DECISION_DENY), "Заблокировано");
+                        ui.selectable_value(
+                            &mut self.ev_decision,
+                            Some(FG_DECISION_ALLOW),
+                            "Разрешено",
+                        );
+                        ui.selectable_value(
+                            &mut self.ev_decision,
+                            Some(FG_DECISION_DENY),
+                            "Заблокировано",
+                        );
                     });
             });
             ui.add_space(6.0);
@@ -3139,7 +3767,13 @@ impl FileGuardApp {
                     .selected_text(op_text(self.ev_op))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.ev_op, None, "Все");
-                        for op in [FG_OP_CREATE, FG_OP_READ, FG_OP_WRITE, FG_OP_SET_INFO, FG_OP_DIR_CTRL] {
+                        for op in [
+                            FG_OP_CREATE,
+                            FG_OP_READ,
+                            FG_OP_WRITE,
+                            FG_OP_SET_INFO,
+                            FG_OP_DIR_CTRL,
+                        ] {
                             ui.selectable_value(&mut self.ev_op, Some(op), operation_name(op));
                         }
                     });
@@ -3160,7 +3794,11 @@ impl FileGuardApp {
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.ev_rule, None, "Все");
                         for r in &snap.rules {
-                            ui.selectable_value(&mut self.ev_rule, Some(r.id), format!("#{} {}", r.id, r.name));
+                            ui.selectable_value(
+                                &mut self.ev_rule,
+                                Some(r.id),
+                                format!("#{} {}", r.id, r.name),
+                            );
                         }
                     });
                 ui.add_space(6.0);
@@ -3190,7 +3828,11 @@ impl FileGuardApp {
                 .color(MUTED),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Обновляется автоматически").size(11.5).color(MUTED));
+                ui.label(
+                    RichText::new("Обновляется автоматически")
+                        .size(11.5)
+                        .color(MUTED),
+                );
             });
         });
         ui.add_space(6.0);
@@ -3207,7 +3849,11 @@ impl FileGuardApp {
 
     fn page_stats(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
-        page_header(ui, "Статистика", "Сводные показатели по журналу мониторинга за выбранный период");
+        page_header(
+            ui,
+            "Статистика",
+            "Сводные показатели по журналу мониторинга за выбранный период",
+        );
 
         card(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -3243,7 +3889,11 @@ impl FileGuardApp {
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.stats_rule, None, "Все");
                         for r in &snap.rules {
-                            ui.selectable_value(&mut self.stats_rule, Some(r.id), format!("#{} {}", r.id, r.name));
+                            ui.selectable_value(
+                                &mut self.stats_rule,
+                                Some(r.id),
+                                format!("#{} {}", r.id, r.name),
+                            );
                         }
                     });
                 ui.add_space(6.0);
@@ -3257,8 +3907,16 @@ impl FileGuardApp {
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.stats_decision, None, "Все");
-                        ui.selectable_value(&mut self.stats_decision, Some(FG_DECISION_ALLOW), "Разрешено");
-                        ui.selectable_value(&mut self.stats_decision, Some(FG_DECISION_DENY), "Заблокировано");
+                        ui.selectable_value(
+                            &mut self.stats_decision,
+                            Some(FG_DECISION_ALLOW),
+                            "Разрешено",
+                        );
+                        ui.selectable_value(
+                            &mut self.stats_decision,
+                            Some(FG_DECISION_DENY),
+                            "Заблокировано",
+                        );
                     });
                 ui.add_space(6.0);
                 ui.label(RichText::new("Операция:").size(12.5).color(MUTED));
@@ -3271,7 +3929,13 @@ impl FileGuardApp {
                     .selected_text(op_text)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.stats_op, None, "Все");
-                        for op in [FG_OP_CREATE, FG_OP_READ, FG_OP_WRITE, FG_OP_SET_INFO, FG_OP_DIR_CTRL] {
+                        for op in [
+                            FG_OP_CREATE,
+                            FG_OP_READ,
+                            FG_OP_WRITE,
+                            FG_OP_SET_INFO,
+                            FG_OP_DIR_CTRL,
+                        ] {
                             ui.selectable_value(&mut self.stats_op, Some(op), operation_name(op));
                         }
                     });
@@ -3290,12 +3954,34 @@ impl FileGuardApp {
         let st = &snap.stats;
         let total = st.total.max(0);
         let pct = |v: i64| -> String {
-            if total > 0 { format!("{:.1}%", v as f64 * 100.0 / total as f64) } else { "0%".to_string() }
+            if total > 0 {
+                format!("{:.1}%", v as f64 * 100.0 / total as f64)
+            } else {
+                "0%".to_string()
+            }
         };
         ui.columns(3, |cols| {
-            stat_card(&mut cols[0], "Всего событий", &fmt_num(st.total), "по выбранному фильтру", ACCENT);
-            stat_card(&mut cols[1], "Разрешено", &fmt_num(st.allowed), &format!("доля: {}", pct(st.allowed)), GREEN);
-            stat_card(&mut cols[2], "Заблокировано", &fmt_num(st.blocked), &format!("доля: {}", pct(st.blocked)), RED);
+            stat_card(
+                &mut cols[0],
+                "Всего событий",
+                &fmt_num(st.total),
+                "по выбранному фильтру",
+                ACCENT,
+            );
+            stat_card(
+                &mut cols[1],
+                "Разрешено",
+                &fmt_num(st.allowed),
+                &format!("доля: {}", pct(st.allowed)),
+                GREEN,
+            );
+            stat_card(
+                &mut cols[2],
+                "Заблокировано",
+                &fmt_num(st.blocked),
+                &format!("доля: {}", pct(st.blocked)),
+                RED,
+            );
         });
         ui.add_space(12.0);
 
@@ -3366,7 +4052,11 @@ impl FileGuardApp {
                     ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
                 }
                 for n in &st.by_user {
-                    let color = if n.name == "(не определён)" { MUTED } else { GREEN };
+                    let color = if n.name == "(не определён)" {
+                        MUTED
+                    } else {
+                        GREEN
+                    };
                     bar_row(ui, &n.name, n.count, max, color, "", &n.name);
                 }
             });
@@ -3392,8 +4082,20 @@ impl FileGuardApp {
                 ui.label(RichText::new("Нет данных").size(12.5).color(MUTED));
                 return;
             }
-            let max_total = st.by_day.iter().map(|d| d.allowed + d.blocked).max().unwrap_or(1).max(1);
-            let max_side = st.by_day.iter().map(|d| d.allowed.max(d.blocked)).max().unwrap_or(1).max(1);
+            let max_total = st
+                .by_day
+                .iter()
+                .map(|d| d.allowed + d.blocked)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let max_side = st
+                .by_day
+                .iter()
+                .map(|d| d.allowed.max(d.blocked))
+                .max()
+                .unwrap_or(1)
+                .max(1);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("день").size(11.5).color(MUTED));
                 ui.add_space(74.0);
@@ -3403,7 +4105,10 @@ impl FileGuardApp {
             });
             for d in &st.by_day {
                 ui.horizontal(|ui| {
-                    ui.add_sized([84.0, 18.0], egui::Label::new(RichText::new(&d.day).size(12.5).color(TEXT)));
+                    ui.add_sized(
+                        [84.0, 18.0],
+                        egui::Label::new(RichText::new(&d.day).size(12.5).color(TEXT)),
+                    );
                     let fa = (d.allowed as f32 / max_side as f32).clamp(0.0, 1.0);
                     let fb = (d.blocked as f32 / max_side as f32).clamp(0.0, 1.0);
                     // Two bars + the "всего" caption share the remaining row.
@@ -3427,7 +4132,10 @@ impl FileGuardApp {
                             .size(11.5)
                             .color(MUTED),
                     )
-                    .on_hover_text(format!("Доля от максимума за день; максимум за период: {}", fmt_num(max_total)));
+                    .on_hover_text(format!(
+                        "Доля от максимума за день; максимум за период: {}",
+                        fmt_num(max_total)
+                    ));
                 });
             }
         });
@@ -3439,11 +4147,19 @@ impl FileGuardApp {
 
     fn page_audit(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
-        page_header(ui, "История событий", "Аудит изменений: правила защиты, настройки службы и действия администраторов");
+        page_header(
+            ui,
+            "История событий",
+            "Аудит изменений: правила защиты, настройки службы и действия администраторов",
+        );
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Поиск:").size(12.5).color(MUTED));
-            ui.add(egui::TextEdit::singleline(&mut self.audit_search).hint_text("действие, пользователь или описание").desired_width(340.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.audit_search)
+                    .hint_text("действие, пользователь или описание")
+                    .desired_width(340.0),
+            );
             if !self.audit_search.is_empty() && ui.button("Сбросить").clicked() {
                 self.audit_search.clear();
             }
@@ -3463,14 +4179,22 @@ impl FileGuardApp {
             .collect();
 
         ui.label(
-            RichText::new(format!("Показано {} из {} записей журнала изменений", filtered.len(), snap.audit.len()))
-                .size(12.5)
-                .color(MUTED),
+            RichText::new(format!(
+                "Показано {} из {} записей журнала изменений",
+                filtered.len(),
+                snap.audit.len()
+            ))
+            .size(12.5)
+            .color(MUTED),
         );
         ui.add_space(6.0);
 
         if filtered.is_empty() {
-            empty_state(ui, "Записей нет", "Изменения правил и настроек будут появляться здесь.");
+            empty_state(
+                ui,
+                "Записей нет",
+                "Изменения правил и настроек будут появляться здесь.",
+            );
             return;
         }
 
@@ -3485,7 +4209,11 @@ impl FileGuardApp {
                         ui.horizontal(|ui| {
                             ui.add_sized(
                                 [150.0, 18.0],
-                                egui::Label::new(RichText::new(time_full(a.timestamp_ms)).size(12.0).color(MUTED)),
+                                egui::Label::new(
+                                    RichText::new(time_full(a.timestamp_ms))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                ),
                             );
                             badge(ui, &a.action, ACCENT, ACCENT_DARK);
                             ui.label(RichText::new(&a.user).size(12.0).color(MUTED));
@@ -3493,7 +4221,8 @@ impl FileGuardApp {
                         ui.horizontal(|ui| {
                             ui.add_space(4.0);
                             ui.add(
-                                egui::Label::new(RichText::new(&a.details).size(12.5).color(TEXT)).wrap(),
+                                egui::Label::new(RichText::new(&a.details).size(12.5).color(TEXT))
+                                    .wrap(),
                             );
                         });
                         if i + 1 < filtered.len() {
@@ -3510,156 +4239,384 @@ impl FileGuardApp {
 
     fn page_settings(&mut self, ui: &mut Ui) {
         let snap = self.snap.clone();
-        page_header(ui, "Настройки", "Параметры защиты, срок хранения журнала и сведения о службе");
-
         let can = snap.connected && snap.info.can_manage;
+        page_header(
+            ui,
+            "Настройки FileGuard",
+            "Отдельное окно настроек: каждый раздел открывается своей вкладкой, все пункты видны сразу",
+        );
 
-        ui.columns(2, |cols| {
-            card(&mut cols[0], |ui| {
-                ui.set_min_width(ui.available_width());
-                card_title(ui, "Защита");
-                ui.horizontal(|ui| {
-                    status_dot(ui, if snap.settings.protection_enabled { GREEN } else { RED });
-                    ui.label(
-                        RichText::new(if snap.settings.protection_enabled {
-                            "Глобальная защита включена"
-                        } else {
-                            "Глобальная защита отключена"
-                        })
-                        .size(15.0)
-                        .strong()
-                        .color(if snap.settings.protection_enabled { GREEN } else { RED }),
-                    );
-                });
-                ui.add_space(8.0);
-                let label = if snap.settings.protection_enabled { "Отключить защиту" } else { "Включить защиту" };
-                let btn = if snap.settings.protection_enabled { danger_button(label) } else { accent_button(label) };
-                if ui.add_enabled(can, btn).clicked() {
-                    let op = self.begin_op(if snap.settings.protection_enabled { "Защита отключена" } else { "Защита включена" });
-                    self.send(Command::SetProtection { op, enabled: !snap.settings.protection_enabled });
-                }
-            });
-
-            card(&mut cols[1], |ui| {
-                ui.set_min_width(ui.available_width());
-                card_title(ui, "Журнал событий");
-                ui.label(RichText::new("Срок хранения записей журнала (дней):").size(12.5).color(MUTED));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_enabled(can, egui::DragValue::new(&mut self.settings_retention).range(1..=3650).speed(1));
-                    if ui.add_enabled(can, accent_button("Сохранить настройки")).clicked() {
-                        let settings = Settings {
-                            protection_enabled: snap.settings.protection_enabled,
-                            retention_days: self.settings_retention.clamp(1, 3650),
-                        };
-                        let op = self.begin_op("Настройки сохранены");
-                        self.send(Command::UpdateSettings { op, settings });
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Записи журнала старше указанного срока автоматически удаляются службой (проверка каждые 5 минут).")
-                        .size(11.5)
-                        .color(MUTED),
-                );
-            });
-        });
-        ui.add_space(12.0);
-
+        // Access status: the separate window must run elevated; if it was
+        // started without rights, offer a shielded relaunch button.
+        let shield = shield_texture(&mut self.exe_icons, ui.ctx());
+        let mut relaunch = false;
         card(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                card_title(ui, "Служба и драйвер");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Обновить сейчас").clicked() {
-                        self.send(Command::Refresh);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                if can {
+                    status_dot(ui, GREEN);
+                    ui.label(
+                        RichText::new(
+                            "Окно настроек открыто от имени администратора — изменения разрешены",
+                        )
+                        .size(13.0)
+                        .strong()
+                        .color(GREEN),
+                    );
+                } else if !snap.connected {
+                    status_dot(ui, RED);
+                    ui.label(
+                        RichText::new("Нет связи со службой FileGuard: настройки недоступны")
+                            .size(13.0)
+                            .strong()
+                            .color(RED),
+                    );
+                } else {
+                    status_dot(ui, AMBER);
+                    ui.label(
+                        RichText::new(
+                            "Окно открыто без прав администратора — доступен только просмотр",
+                        )
+                        .size(13.0)
+                        .strong()
+                        .color(AMBER),
+                    );
+                    if ui
+                        .add(shielded_button(
+                            "Запустить от имени администратора",
+                            shield.as_ref(),
+                            true,
+                        ))
+                        .on_hover_text(
+                            "Запустить отдельное окно настроек с правами администратора (UAC)",
+                        )
+                        .clicked()
+                    {
+                        relaunch = true;
                     }
-                });
+                }
             });
-            egui::Grid::new("settings_service_grid").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
-                kv_row(ui, "Версия службы", if snap.info.version.is_empty() { "—" } else { &snap.info.version });
-                kv_row(ui, "База данных", if snap.info.db_path.is_empty() { "—" } else { &snap.info.db_path });
-                kv_row(ui, "Каталог данных", if snap.info.data_dir.is_empty() { "—" } else { &snap.info.data_dir });
-                kv_row(ui, "Драйвер", if snap.info.driver_path.is_empty() { "—" } else { &snap.info.driver_path });
-                kv_row(ui, "Каталог установки", if snap.info.install_dir.is_empty() { "—" } else { &snap.info.install_dir });
-                kv_row(ui, "Драйвер подключён", if snap.overview.driver.connected { "да" } else { "нет" });
-                kv_row(ui, "ABI протокола", &snap.overview.driver.abi_version.to_string());
-                kv_row(ui, "Потеряно событий", &snap.overview.driver.dropped_events.to_string());
-                kv_row(ui, "Счётчик заблокировано", &fmt_num(snap.overview.driver.total_blocked as i64));
-                kv_row(ui, "Счётчик разрешено", &fmt_num(snap.overview.driver.total_allowed as i64));
-                kv_row(
-                    ui,
-                    "Автозагрузка",
-                    if !snap.connected {
-                        "—"
-                    } else if snap.info.autostart {
-                        "включена (при входе в систему)"
-                    } else {
-                        "не зарегистрирована"
-                    },
-                );
-                kv_row(
-                    ui,
-                    "Самозащита службы",
-                    if !snap.connected {
-                        "—"
-                    } else if snap.info.self_protected {
-                        "активна"
-                    } else {
-                        "не активна"
-                    },
-                );
-                kv_row(
-                    ui,
-                    "Права клиента",
-                    if !snap.connected {
-                        "—"
-                    } else if snap.info.can_manage {
-                        "управление разрешено"
-                    } else {
-                        "только просмотр и ответы на запросы"
-                    },
-                );
-            });
-            if snap.connected && !snap.info.autostart_command.is_empty() {
-                ui.label(
-                    RichText::new(format!("Команда автозагрузки: {}", snap.info.autostart_command))
-                        .size(11.0)
-                        .color(MUTED),
-                );
+        });
+        if relaunch {
+            self.open_settings_window();
+        }
+        ui.add_space(10.0);
+
+        let mut tab = self.settings_tab;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            for t in SettingsTab::ALL {
+                if tab_button(ui, t.title(), tab == t)
+                    .on_hover_text(t.hint())
+                    .clicked()
+                {
+                    tab = t;
+                }
             }
-            ui.add_space(8.0);
-            if snap.connected {
-                if !snap.info.autostart {
+        });
+        self.settings_tab = tab;
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(self.settings_tab.hint())
+                .size(12.0)
+                .color(MUTED),
+        );
+        ui.add_space(10.0);
+
+        let active_tab = self.settings_tab;
+        match active_tab {
+            SettingsTab::Protection => {
+                card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    card_title(ui, "Глобальная защита");
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        status_dot(ui, AMBER);
+                        status_dot(
+                            ui,
+                            if snap.settings.protection_enabled {
+                                GREEN
+                            } else {
+                                RED
+                            },
+                        );
                         ui.label(
-                            RichText::new("Автозагрузка клиента не зарегистрирована: при входе в систему FileGuard не запустится автоматически")
-                                .size(12.5)
-                                .color(AMBER),
+                            RichText::new(if snap.settings.protection_enabled {
+                                "Глобальная защита включена"
+                            } else {
+                                "Глобальная защита отключена"
+                            })
+                            .size(15.0)
+                            .strong()
+                            .color(
+                                if snap.settings.protection_enabled {
+                                    GREEN
+                                } else {
+                                    RED
+                                },
+                            ),
                         );
                     });
-                } else if snap.info.self_protected && snap.info.can_manage {
+                    ui.add_space(8.0);
+                    let label = if snap.settings.protection_enabled {
+                        "Отключить защиту"
+                    } else {
+                        "Включить защиту"
+                    };
+                    let btn = if snap.settings.protection_enabled {
+                        danger_button(label)
+                    } else {
+                        accent_button(label)
+                    };
+                    if ui.add_enabled(can, btn).clicked() {
+                        let op = self.begin_op(if snap.settings.protection_enabled {
+                            "Защита отключена"
+                        } else {
+                            "Защита включена"
+                        });
+                        self.send(Command::SetProtection {
+                            op,
+                            enabled: !snap.settings.protection_enabled,
+                        });
+                    }
+                    if !can {
+                        ui.label(
+                            RichText::new("Требуются права администратора")
+                                .size(11.5)
+                                .color(AMBER),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Когда защита включена, драйвер применяет правила доступа ко всем защищённым объектам. Когда защита отключена, правила сохраняются, но не применяются: доступ ко всем файлам разрешён.")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Правила и профили доступа настраиваются в главном окне → «Правила доступа».")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                });
+            }
+            SettingsTab::Journal => {
+                card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    card_title(ui, "Журнал событий");
+                    ui.label(
+                        RichText::new("Срок хранения записей журнала (дней):")
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(
+                            can,
+                            egui::DragValue::new(&mut self.settings_retention)
+                                .range(1..=3650)
+                                .speed(1),
+                        );
+                        if ui
+                            .add_enabled(can, accent_button("Сохранить настройки"))
+                            .clicked()
+                        {
+                            let settings = Settings {
+                                protection_enabled: snap.settings.protection_enabled,
+                                retention_days: self.settings_retention.clamp(1, 3650),
+                            };
+                            let op = self.begin_op("Настройки сохранены");
+                            self.send(Command::UpdateSettings { op, settings });
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Записи журнала старше указанного срока автоматически удаляются службой (проверка каждые 5 минут).")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                    if !can {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Требуются права администратора")
+                                .size(11.5)
+                                .color(AMBER),
+                        );
+                    }
+                });
+            }
+            SettingsTab::Service => {
+                card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        card_title(ui, "Служба и драйвер");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Обновить сейчас").clicked() {
+                                self.send(Command::Refresh);
+                            }
+                        });
+                    });
+                    egui::Grid::new("settings_service_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 6.0])
+                        .show(ui, |ui| {
+                            kv_row(
+                                ui,
+                                "Версия службы",
+                                if snap.info.version.is_empty() {
+                                    "—"
+                                } else {
+                                    &snap.info.version
+                                },
+                            );
+                            kv_row(
+                                ui,
+                                "База данных",
+                                if snap.info.db_path.is_empty() {
+                                    "—"
+                                } else {
+                                    &snap.info.db_path
+                                },
+                            );
+                            kv_row(
+                                ui,
+                                "Каталог данных",
+                                if snap.info.data_dir.is_empty() {
+                                    "—"
+                                } else {
+                                    &snap.info.data_dir
+                                },
+                            );
+                            kv_row(
+                                ui,
+                                "Драйвер",
+                                if snap.info.driver_path.is_empty() {
+                                    "—"
+                                } else {
+                                    &snap.info.driver_path
+                                },
+                            );
+                            kv_row(
+                                ui,
+                                "Каталог установки",
+                                if snap.info.install_dir.is_empty() {
+                                    "—"
+                                } else {
+                                    &snap.info.install_dir
+                                },
+                            );
+                            kv_row(
+                                ui,
+                                "Драйвер подключён",
+                                if snap.overview.driver.connected {
+                                    "да"
+                                } else {
+                                    "нет"
+                                },
+                            );
+                            kv_row(
+                                ui,
+                                "ABI протокола",
+                                &snap.overview.driver.abi_version.to_string(),
+                            );
+                            kv_row(
+                                ui,
+                                "Потеряно событий",
+                                &snap.overview.driver.dropped_events.to_string(),
+                            );
+                            kv_row(
+                                ui,
+                                "Счётчик заблокировано",
+                                &fmt_num(snap.overview.driver.total_blocked as i64),
+                            );
+                            kv_row(
+                                ui,
+                                "Счётчик разрешено",
+                                &fmt_num(snap.overview.driver.total_allowed as i64),
+                            );
+                            kv_row(
+                                ui,
+                                "Автозагрузка",
+                                if !snap.connected {
+                                    "—"
+                                } else if snap.info.autostart {
+                                    "включена (при входе в систему)"
+                                } else {
+                                    "не зарегистрирована"
+                                },
+                            );
+                            kv_row(
+                                ui,
+                                "Самозащита службы",
+                                if !snap.connected {
+                                    "—"
+                                } else if snap.info.self_protected {
+                                    "активна"
+                                } else {
+                                    "не активна"
+                                },
+                            );
+                            kv_row(
+                                ui,
+                                "Права клиента",
+                                if !snap.connected {
+                                    "—"
+                                } else if snap.info.can_manage {
+                                    "управление разрешено"
+                                } else {
+                                    "только просмотр и ответы на запросы"
+                                },
+                            );
+                        });
+                    if snap.connected && !snap.info.autostart_command.is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Команда автозагрузки: {}",
+                                snap.info.autostart_command
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    if snap.connected {
+                        if !snap.info.autostart {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, AMBER);
+                                ui.label(
+                                    RichText::new("Автозагрузка клиента не зарегистрирована: при входе в систему FileGuard не запустится автоматически")
+                                        .size(12.5)
+                                        .color(AMBER),
+                                );
+                            });
+                        } else if snap.info.self_protected && snap.info.can_manage {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, GREEN);
+                                ui.label(
+                                    RichText::new("Служба защищена от остановки и отключения, автозагрузка активна")
+                                        .size(12.5)
+                                        .color(GREEN),
+                                );
+                            });
+                        }
+                    }
                     ui.horizontal(|ui| {
                         status_dot(ui, GREEN);
                         ui.label(
-                            RichText::new("Служба защищена от остановки и отключения, автозагрузка активна")
+                            RichText::new("Хранилище защищено (SYSTEM, Администраторы)")
                                 .size(12.5)
                                 .color(GREEN),
                         );
                     });
-                }
+                    ui.label(
+                        RichText::new("Каталог C:\\ProgramData\\FileGuard и файлы базы данных и журнала службы доступны только SYSTEM и группе Администраторы (защищённый DACL без наследования).")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                });
             }
-            ui.horizontal(|ui| {
-                status_dot(ui, GREEN);
-                ui.label(RichText::new("Хранилище защищено (SYSTEM, Администраторы)").size(12.5).color(GREEN));
-            });
-            ui.label(
-                RichText::new("Каталог C:\\ProgramData\\FileGuard и файлы базы данных и журнала службы доступны только SYSTEM и группе Администраторы (защищённый DACL без наследования).")
-                    .size(11.5)
-                    .color(MUTED),
-            );
-        });
+        }
+        ui.add_space(6.0);
     }
 
     // =======================================================================
@@ -3729,11 +4686,21 @@ impl FileGuardApp {
             });
     }
 
-    fn pending_row(&mut self, ui: &mut Ui, ev: &EventRecord, rules: &[Rule]) -> Option<NotifAction> {
+    fn pending_row(
+        &mut self,
+        ui: &mut Ui,
+        ev: &EventRecord,
+        rules: &[Rule],
+    ) -> Option<NotifAction> {
         let rule = rules.iter().find(|r| r.id == ev.rule_id);
         let mode = rule.map(|r| r.mode);
-        let (allow_ok, deny_ok, allow_tip, deny_tip) =
-            notif_button_flags(self.can_manage(), self.snap.connected, &ev.process, mode, true);
+        let (allow_ok, deny_ok, allow_tip, deny_tip) = notif_button_flags(
+            self.can_manage(),
+            self.snap.connected,
+            &ev.process,
+            mode,
+            true,
+        );
         let mut action: Option<NotifAction> = None;
         Frame::NONE
             .fill(Color32::from_rgb(25, 33, 48))
@@ -3757,7 +4724,11 @@ impl FileGuardApp {
                         Color32::from_rgb(14, 48, 66),
                         Color32::from_rgb(165, 230, 255),
                     );
-                    ui.label(RichText::new(format!("PID {}", ev.pid)).size(11.0).color(MUTED));
+                    ui.label(
+                        RichText::new(format!("PID {}", ev.pid))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
                     if !stack_buttons {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             action = pending_buttons(ui, allow_ok, deny_ok, allow_tip, deny_tip);
@@ -3784,19 +4755,23 @@ impl FileGuardApp {
                             ui.label(RichText::new("Объект:").size(11.0).color(MUTED));
                             let r = ui.add_sized(
                                 [(w - 58.0).max(100.0), 18.0],
-                                egui::Label::new(RichText::new(&ev.path).size(12.5).strong().color(TEXT))
-                                    .truncate(),
+                                egui::Label::new(
+                                    RichText::new(&ev.path).size(12.5).strong().color(TEXT),
+                                )
+                                .truncate(),
                             );
                             let _ = r.on_hover_text(&ev.path);
                         });
                         let app_line = if ev.process.trim().is_empty() {
-                            "Приложение: процесс не определён (системный или сетевой запрос)".to_string()
+                            "Приложение: процесс не определён (системный или сетевой запрос)"
+                                .to_string()
                         } else {
                             format!("Приложение: {}", ev.process)
                         };
                         let r = ui.add_sized(
                             [w, 15.0],
-                            egui::Label::new(RichText::new(&app_line).size(11.0).color(MUTED)).truncate(),
+                            egui::Label::new(RichText::new(&app_line).size(11.0).color(MUTED))
+                                .truncate(),
                         );
                         let _ = r.on_hover_text(&app_line);
                         let rl = match rule {
@@ -3816,7 +4791,8 @@ impl FileGuardApp {
                         );
                         let r = ui.add_sized(
                             [w, 15.0],
-                            egui::Label::new(RichText::new(&meta).size(11.0).color(MUTED)).truncate(),
+                            egui::Label::new(RichText::new(&meta).size(11.0).color(MUTED))
+                                .truncate(),
                         );
                         let tip = if ev.user_sid.is_empty() {
                             meta.clone()
@@ -3851,13 +4827,24 @@ impl FileGuardApp {
         // 1. Drain checkbox toggles and button actions posted by the window.
         let (toggles, queued): (Vec<(u64, Option<String>, bool)>, Vec<(u64, NotifAction)>) = {
             let mut v = self.notif_view.lock().unwrap_or_else(|e| e.into_inner());
-            (std::mem::take(&mut v.toggles), std::mem::take(&mut v.actions))
+            (
+                std::mem::take(&mut v.toggles),
+                std::mem::take(&mut v.actions),
+            )
         };
         for (uid, path, checked) in toggles {
-            if let Some(n) = self.notifs.iter_mut().find(|n| n.uid == uid && n.leaving.is_none()) {
+            if let Some(n) = self
+                .notifs
+                .iter_mut()
+                .find(|n| n.uid == uid && n.leaving.is_none())
+            {
                 match path {
                     Some(p) => {
-                        if let Some(e) = n.entries.iter_mut().find(|e| e.path.eq_ignore_ascii_case(&p)) {
+                        if let Some(e) = n
+                            .entries
+                            .iter_mut()
+                            .find(|e| e.path.eq_ignore_ascii_case(&p))
+                        {
                             e.checked = checked;
                         }
                     }
@@ -3870,7 +4857,11 @@ impl FileGuardApp {
             }
         }
         for (uid, act) in queued {
-            if let Some(pos) = self.notifs.iter().position(|n| n.uid == uid && n.leaving.is_none()) {
+            if let Some(pos) = self
+                .notifs
+                .iter()
+                .position(|n| n.uid == uid && n.leaving.is_none())
+            {
                 let item = self.notifs[pos].clone();
                 self.apply_notif_action(&item, act);
                 self.notifs[pos].leaving = Some(now);
@@ -3900,7 +4891,9 @@ impl FileGuardApp {
                 rc.bottom as f32 / scale,
             ),
             None => {
-                let m = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1280.0, 720.0));
+                let m = ctx
+                    .input(|i| i.viewport().monitor_size)
+                    .unwrap_or(egui::vec2(1280.0, 720.0));
                 (0.0, 0.0, m.x, m.y)
             }
         };
@@ -3941,7 +4934,8 @@ impl FileGuardApp {
             self.notif_last_x = None;
         }
         let enter_start = self.notif_enter.unwrap_or(now);
-        let t = (now.saturating_duration_since(enter_start).as_secs_f32() / ENTER_SECS).clamp(0.0, 1.0);
+        let t =
+            (now.saturating_duration_since(enter_start).as_secs_f32() / ENTER_SECS).clamp(0.0, 1.0);
         let animating = t < 1.0;
         let final_x = (wr - NOTIF_W - NOTIF_MARGIN).max(wl + 4.0);
         let final_top = (wb - total_h - NOTIF_MARGIN).max(wt + 4.0);
@@ -3971,7 +4965,10 @@ impl FileGuardApp {
         };
 
         // 7. Position / resize the native window when needed.
-        let size_changed = self.notif_last_h.map(|h| (h - total_h).abs() > 0.5).unwrap_or(true);
+        let size_changed = self
+            .notif_last_h
+            .map(|h| (h - total_h).abs() > 0.5)
+            .unwrap_or(true);
         let pos_changed = self
             .notif_last_x
             .map(|lx| (lx - x).abs() > 0.2)
@@ -3988,10 +4985,16 @@ impl FileGuardApp {
             .with_inner_size([NOTIF_W, total_h])
             .with_position([x, final_top]);
         if size_changed {
-            ctx.send_viewport_cmd_to(vp_id, ViewportCommand::InnerSize(egui::vec2(NOTIF_W, total_h)));
+            ctx.send_viewport_cmd_to(
+                vp_id,
+                ViewportCommand::InnerSize(egui::vec2(NOTIF_W, total_h)),
+            );
         }
         if pos_changed {
-            ctx.send_viewport_cmd_to(vp_id, ViewportCommand::OuterPosition(egui::pos2(x, final_top)));
+            ctx.send_viewport_cmd_to(
+                vp_id,
+                ViewportCommand::OuterPosition(egui::pos2(x, final_top)),
+            );
         }
         self.notif_last_x = Some(x);
         self.notif_last_h = Some(total_h);
@@ -4010,7 +5013,12 @@ impl FileGuardApp {
             // below always runs), but leave the root in charge of click and
             // checkbox feedback.
             let mut root_dirty = false;
-            let NotifView { shared, icons, actions, toggles } = &mut *view;
+            let NotifView {
+                shared,
+                icons,
+                actions,
+                toggles,
+            } = &mut *view;
             let total_h = shared.total_h;
             let waiting = shared.waiting;
             let can_manage = shared.can_manage;
@@ -4019,7 +5027,11 @@ impl FileGuardApp {
             let now_cb = Instant::now();
             let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(NOTIF_W, total_h));
             egui::CentralPanel::default()
-                .frame(Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(Margin::same(0)))
+                .frame(
+                    Frame::NONE
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(Margin::same(0)),
+                )
                 .show(ui, |ui| {
                     ui.set_clip_rect(clip);
                     // Card rectangles, bottom-to-top (index 0 is the bottom card).
@@ -4038,9 +5050,12 @@ impl FileGuardApp {
                     for pass in 0..2 {
                         for i in 0..cards.len() {
                             let leaving_p = cards[i].leaving.map(|s| {
-                                (now_cb.saturating_duration_since(s).as_secs_f32() / LEAVE_SECS).clamp(0.0, 1.0)
+                                (now_cb.saturating_duration_since(s).as_secs_f32() / LEAVE_SECS)
+                                    .clamp(0.0, 1.0)
                             });
-                            if (pass == 0 && leaving_p.is_some()) || (pass == 1 && leaving_p.is_none()) {
+                            if (pass == 0 && leaving_p.is_some())
+                                || (pass == 1 && leaving_p.is_none())
+                            {
                                 continue;
                             }
                             let rect = rects[i];
@@ -4055,7 +5070,8 @@ impl FileGuardApp {
                                     ui.multiply_opacity((1.0 - p).clamp(0.0, 1.0));
                                     let mut dummy = Vec::new();
                                     let _ = draw_notification_card(
-                                        ui, card, 0, false, false, can_manage, connected, icons, &mut dummy,
+                                        ui, card, 0, false, false, can_manage, connected, icons,
+                                        &mut dummy,
                                     );
                                 });
                             } else {
@@ -4216,16 +5232,52 @@ impl FileGuardApp {
                             badge(ui, &format!("ID {id}"), MUTED, Color32::from_rgb(38, 48, 66));
                         }
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Объектов: {} · Приложений: {} · Профилей: {}",
+                                ed.rule.paths.len(),
+                                ed.rule.processes.len(),
+                                ed.rule.exceptions.len()
+                            ))
+                            .size(11.5)
+                            .color(MUTED),
+                        );
+                    });
                 });
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+
+                // Tab strip stays outside the scroll area: every section of
+                // the editor is visible at once and nothing is hidden below
+                // the fold.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(7.0, 6.0);
+                    for t in EditorTab::ALL {
+                        let label = match t {
+                            EditorTab::General => t.title().to_string(),
+                            EditorTab::Objects => format!("{} ({})", t.title(), ed.rule.paths.len()),
+                            EditorTab::Apps => format!("{} ({})", t.title(), ed.rule.processes.len()),
+                            EditorTab::Profiles => format!("{} ({})", t.title(), ed.rule.exceptions.len()),
+                        };
+                        if tab_button(ui, &label, ed.tab == t).clicked() {
+                            ed.tab = t;
+                            ed.error = None;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
 
                 ScrollArea::vertical()
                     .id_salt("fg_editor_scroll")
-                    .max_height(520.0)
+                    .max_height(430.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width() - 12.0);
 
+                        match ed.tab {
+                            EditorTab::General => {
                         // ---- name
                         ui.label(RichText::new("Название правила").size(12.5).color(MUTED));
                         ui.add(egui::TextEdit::singleline(&mut ed.rule.name).hint_text("например, «Секретные документы»").desired_width(f32::INFINITY));
@@ -4276,13 +5328,34 @@ impl FileGuardApp {
                             ui.add_space(14.0);
                             ui.checkbox(&mut ed.rule.enabled, "Правило включено");
                         });
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
+                        ui.add_space(10.0);
+                        Frame::NONE
+                            .fill(CARD)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "В правиле: объектов — {}, приложений в списке — {}, профилей доступа — {}.",
+                                        ed.rule.paths.len(),
+                                        ed.rule.processes.len(),
+                                        ed.rule.exceptions.len()
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT),
+                                );
+                                ui.label(
+                                    RichText::new("Все разделы редактора видны в строке вкладок выше: «Основное», «Защищаемые объекты», «Приложения», «Профили доступа» — ничего не спрятано ниже.")
+                                        .size(11.5)
+                                        .color(MUTED),
+                                );
+                            });
+                            }
+                            EditorTab::Objects => {
                         // ---- paths
                         ui.label(RichText::new("Защищаемые объекты").size(13.5).strong().color(TEXT));
-                        ui.label(RichText::new("Можно добавить сразу несколько файлов или папок; отмеченные галочкой «профиль» объекты используются для предварительного разрешения приложениям.").size(11.5).color(MUTED));
+                        ui.label(RichText::new("Можно добавить сразу несколько файлов или папок. Заранее разрешённые приложения и объекты для них настраиваются на вкладке «Профили доступа».").size(11.5).color(MUTED));
                         ui.add_space(4.0);
                         if ed.rule.paths.is_empty() {
                             ui.label(RichText::new("Пути пока не добавлены — добавьте хотя бы один файл, папку или диск.").size(12.0).color(AMBER));
@@ -4298,21 +5371,6 @@ impl FileGuardApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        let mut in_profile = ed.grant_paths.iter().any(|g| g.eq_ignore_ascii_case(&p.path));
-                                        if ui
-                                            .checkbox(&mut in_profile, "")
-                                            .on_hover_text("Включить объект в профиль доступа для выбранных приложений")
-                                            .changed()
-                                        {
-                                            if in_profile {
-                                                ed.grant_paths.push(p.path.clone());
-                                            } else {
-                                                ed.grant_paths.retain(|g| !g.eq_ignore_ascii_case(&p.path));
-                                            }
-                                        }
-                                        if in_profile {
-                                            badge(ui, "ПРОФИЛЬ", Color32::from_rgb(190, 242, 100), Color32::from_rgb(54, 83, 20));
-                                        }
                                         badge(ui, kind_name(&p.kind), kfg, kbg);
                                         let r = ui.add(egui::Label::new(RichText::new(&p.path).size(12.5).color(TEXT)).truncate());
                                         let _ = r.on_hover_text(&p.path);
@@ -4391,10 +5449,8 @@ impl FileGuardApp {
                                 }
                             }
                         });
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
+                            }
+                            EditorTab::Apps => {
                         // ---- processes
                         if ed.rule.mode != FG_MODE_DENY_ALL {
                             let (list_title, hint) = match ed.rule.mode {
@@ -4459,13 +5515,10 @@ impl FileGuardApp {
                                     .color(MUTED),
                             );
                         }
-
-                        // ---- preconfigured per-object access profiles
+                            }
+                            EditorTab::Profiles => {
                         if ed.rule.mode != FG_MODE_DENY_ALL {
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Профили доступа (заранее разрешённые приложения)").size(13.5).strong().color(TEXT));
+                            ui.label(RichText::new("Заранее разрешённые приложения").size(13.5).strong().color(TEXT));
                             ui.label(
                                 RichText::new("Отметьте один или несколько защищаемых объектов, добавьте одно или несколько приложений и нажмите «Дать доступ». Эти приложения смогут работать с отмеченными объектами без запроса; для остальных приложений действуют режим и списки правила. Профили не действуют в режиме «Запретить всем» и снимаются при добавлении приложения в чёрный список.")
                                     .size(11.5)
@@ -4640,6 +5693,21 @@ impl FileGuardApp {
                             if ui.add_enabled(can_grant, accent_button(&label)).clicked() {
                                 editor_add_profile(&mut ed);
                             }
+                        } else {
+                            Frame::NONE
+                                .fill(AMBER_DARK)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("Режим «Запретить всем»: профили доступа не действуют и не сохраняются. Выберите другой режим на вкладке «Основное» — например «Разрешить только перечисленным» или «Спрашивать пользователя».")
+                                            .size(12.0)
+                                            .color(AMBER),
+                                    );
+                                });
+                        }
+                            }
                         }
                     });
 
@@ -4654,7 +5722,19 @@ impl FileGuardApp {
                             ui.label(RichText::new(err).size(12.5).color(RED));
                         });
                 }
-                ui.add_space(12.0);
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Объектов: {} · Приложений: {} · Профилей доступа: {} · Операции: {}",
+                        ed.rule.paths.len(),
+                        ed.rule.processes.len(),
+                        ed.rule.exceptions.len(),
+                        access_mask_names(ed.rule.access_mask)
+                    ))
+                    .size(11.5)
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let save_btn = if is_new { accent_button("Создать правило") } else { accent_button("Сохранить изменения") };
                     if ui.add_enabled(can_save, save_btn).clicked() {
@@ -4680,11 +5760,18 @@ impl FileGuardApp {
         if save {
             editor_prune_exceptions(&mut ed);
             if ed.rule.access_mask == 0 {
-                ed.error = Some("Выберите хотя бы одну операцию, на которую действует правило".into());
+                ed.tab = EditorTab::General;
+                ed.error =
+                    Some("Выберите хотя бы одну операцию, на которую действует правило".into());
             } else if ed.rule.paths.is_empty() {
+                ed.tab = EditorTab::Objects;
                 ed.error = Some("Добавьте хотя бы один защищаемый путь".into());
             } else {
-                let success = if is_new { "Правило защиты создано" } else { "Правило защиты сохранено" };
+                let success = if is_new {
+                    "Правило защиты создано"
+                } else {
+                    "Правило защиты сохранено"
+                };
                 let op = self.begin_op(success);
                 ed.pending_op = Some(op);
                 ed.error = None;
@@ -4769,12 +5856,19 @@ fn editor_add_path(ed: &mut RuleEditor, raw: &str, kind: &str) -> bool {
     match normalize_dos_path(raw) {
         Ok(norm) => {
             let kind = if is_drive_root(&norm) { "disk" } else { kind };
-            if ed.rule.paths.iter().any(|p| p.path.eq_ignore_ascii_case(&norm)) {
+            if ed
+                .rule
+                .paths
+                .iter()
+                .any(|p| p.path.eq_ignore_ascii_case(&norm))
+            {
                 ed.error = Some("Такой путь уже добавлен в правило".into());
                 return false;
             }
             if ed.rule.paths.len() >= FG_MAX_RULE_PATHS as usize {
-                ed.error = Some(format!("В одном правиле допустимо не более {FG_MAX_RULE_PATHS} путей"));
+                ed.error = Some(format!(
+                    "В одном правиле допустимо не более {FG_MAX_RULE_PATHS} путей"
+                ));
                 return false;
             }
             ed.rule.paths.push(PathEntry::new(norm.clone(), kind));
@@ -4799,7 +5893,10 @@ fn editor_rule_path_covers(rule_path: &str, recursive: bool, target: &str) -> bo
     if r.is_empty() {
         return false;
     }
-    let prefix = target.get(..r.len()).map(|p| p.eq_ignore_ascii_case(r)).unwrap_or(false);
+    let prefix = target
+        .get(..r.len())
+        .map(|p| p.eq_ignore_ascii_case(r))
+        .unwrap_or(false);
     if !prefix {
         return false;
     }
@@ -4819,9 +5916,14 @@ fn editor_rule_path_covers(rule_path: &str, recursive: bool, target: &str) -> bo
 fn editor_prune_exceptions(ed: &mut RuleEditor) {
     let recursive = ed.rule.recursive;
     let paths: Vec<String> = ed.rule.paths.iter().map(|p| p.path.clone()).collect();
-    let covered = |target: &str| paths.iter().any(|p| editor_rule_path_covers(p, recursive, target));
+    let covered = |target: &str| {
+        paths
+            .iter()
+            .any(|p| editor_rule_path_covers(p, recursive, target))
+    };
     ed.rule.exceptions.retain(|ex| covered(&ex.path));
-    ed.grant_paths.retain(|g| paths.iter().any(|p| p.eq_ignore_ascii_case(g)));
+    ed.grant_paths
+        .retain(|g| paths.iter().any(|p| p.eq_ignore_ascii_case(g)));
 }
 
 /// Mirrors the service's process-entry overlap rule so the editor can group
@@ -4839,7 +5941,10 @@ fn editor_proc_overlap(a: &str, b: &str) -> bool {
         if e.contains('\\') || e.contains('/') || e.contains(':') {
             return false;
         }
-        p.rsplit(['\\', '/']).next().map(|n| n.eq_ignore_ascii_case(e)).unwrap_or(false)
+        p.rsplit(['\\', '/'])
+            .next()
+            .map(|n| n.eq_ignore_ascii_case(e))
+            .unwrap_or(false)
     }
     matches(a, b) || matches(b, a)
 }
@@ -4865,7 +5970,11 @@ fn editor_add_grant_process(ed: &mut RuleEditor, raw: &str) -> bool {
             return false;
         }
     };
-    if ed.grant_processes.iter().any(|p| editor_proc_overlap(p, &proc)) {
+    if ed
+        .grant_processes
+        .iter()
+        .any(|p| editor_proc_overlap(p, &proc))
+    {
         ed.error = Some(format!("Приложение «{proc}» уже выбрано для профиля"));
         return false;
     }
@@ -4882,7 +5991,9 @@ fn editor_add_grant_process(ed: &mut RuleEditor, raw: &str) -> bool {
 /// applications as per-object rule exceptions.
 fn editor_add_profile(ed: &mut RuleEditor) -> bool {
     if ed.rule.mode == FG_MODE_DENY_ALL {
-        ed.error = Some("Правило «Запретить всем» не поддерживает исключения: измените режим доступа".into());
+        ed.error = Some(
+            "Правило «Запретить всем» не поддерживает исключения: измените режим доступа".into(),
+        );
         return false;
     }
     editor_prune_exceptions(ed);
@@ -4896,26 +6007,33 @@ fn editor_add_profile(ed: &mut RuleEditor) -> bool {
     }
     let mut additions: Vec<RuleException> = Vec::new();
     for proc_name in &ed.grant_processes {
-        if ed.rule.processes_deny.iter().any(|d| editor_proc_overlap(d, proc_name)) {
+        if ed
+            .rule
+            .processes_deny
+            .iter()
+            .any(|d| editor_proc_overlap(d, proc_name))
+        {
             ed.error = Some(format!(
                 "Приложение «{proc_name}» внесено в чёрный список правила — сначала уберите его из чёрного списка"
             ));
             return false;
         }
         for path in &ed.grant_paths {
-            let dup = ed
-                .rule
-                .exceptions
-                .iter()
-                .chain(additions.iter())
-                .any(|ex| ex.path.eq_ignore_ascii_case(path) && editor_proc_overlap(&ex.process, proc_name));
+            let dup = ed.rule.exceptions.iter().chain(additions.iter()).any(|ex| {
+                ex.path.eq_ignore_ascii_case(path) && editor_proc_overlap(&ex.process, proc_name)
+            });
             if !dup {
-                additions.push(RuleException { process: proc_name.clone(), path: path.clone() });
+                additions.push(RuleException {
+                    process: proc_name.clone(),
+                    path: path.clone(),
+                });
             }
         }
     }
     if ed.rule.exceptions.len() + additions.len() > FG_MAX_EXCEPTIONS as usize {
-        ed.error = Some(format!("В правиле допустимо не более {FG_MAX_EXCEPTIONS} исключений доступа"));
+        ed.error = Some(format!(
+            "В правиле допустимо не более {FG_MAX_EXCEPTIONS} исключений доступа"
+        ));
         return false;
     }
     if additions.is_empty() {
@@ -4937,14 +6055,41 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut inserted = false;
     for (name, candidates) in [
-        ("segoeui", ["C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf"]),
-        ("segoeuib", ["C:\\Windows\\Fonts\\segoeuib.ttf", "C:\\Windows\\Fonts\\arialbd.ttf"]),
-        ("consola", ["C:\\Windows\\Fonts\\consola.ttf", "C:\\Windows\\Fonts\\cour.ttf"]),
-        ("seguisym", ["C:\\Windows\\Fonts\\seguisym.ttf", "C:\\Windows\\Fonts\\seguisym.ttf"]),
+        (
+            "segoeui",
+            [
+                "C:\\Windows\\Fonts\\segoeui.ttf",
+                "C:\\Windows\\Fonts\\arial.ttf",
+            ],
+        ),
+        (
+            "segoeuib",
+            [
+                "C:\\Windows\\Fonts\\segoeuib.ttf",
+                "C:\\Windows\\Fonts\\arialbd.ttf",
+            ],
+        ),
+        (
+            "consola",
+            [
+                "C:\\Windows\\Fonts\\consola.ttf",
+                "C:\\Windows\\Fonts\\cour.ttf",
+            ],
+        ),
+        (
+            "seguisym",
+            [
+                "C:\\Windows\\Fonts\\seguisym.ttf",
+                "C:\\Windows\\Fonts\\seguisym.ttf",
+            ],
+        ),
     ] {
         for path in candidates {
             if let Ok(bytes) = std::fs::read(path) {
-                fonts.font_data.insert(name.to_string(), std::sync::Arc::new(FontData::from_owned(bytes)));
+                fonts.font_data.insert(
+                    name.to_string(),
+                    std::sync::Arc::new(FontData::from_owned(bytes)),
+                );
                 inserted = true;
                 break;
             }
@@ -5022,11 +6167,25 @@ fn setup_style(ctx: &egui::Context) {
         v.widgets.open.corner_radius = CornerRadius::same(7);
         v.widgets.open.expansion = 0.0;
 
-        style.text_styles.insert(TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Small, FontId::new(11.0, FontFamily::Proportional));
-        style.text_styles.insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(22.0, FontFamily::Proportional),
+        );
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(13.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(11.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(12.0, FontFamily::Monospace),
+        );
     });
 }
 
@@ -5043,13 +6202,21 @@ impl eframe::App for FileGuardApp {
     /// minimized. (A window hidden to the tray is still treated as visible by
     /// winit/eframe, so its `ui` runs normally on wake-ups.)
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(s) = self.rx.try_recv() {
+        while let Ok(mut s) = self.rx.try_recv() {
+            if self.settings_only {
+                // The settings window has no tray icon and no notification
+                // cards: do not enqueue events or play alert sounds twice.
+                s.overview.pending.clear();
+                s.overview.recent.clear();
+            }
             self.apply_snapshot(s);
         }
 
         // Tray requests (restore the main window / open Settings) and the
         // live status, counters and journal lines published to the tray icon.
-        self.handle_tray(ctx);
+        if !self.settings_only {
+            self.handle_tray(ctx);
+        }
 
         let visible = ctx.input(|i| i.viewport().visible()).unwrap_or(true);
         let minimized_with_cards = !visible && !self.notifs.is_empty();
@@ -5065,6 +6232,17 @@ impl eframe::App for FileGuardApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.hidden_paint.on_ui();
         let ctx = ui.ctx().clone();
+
+        // The separate `--settings` window renders only the tabbed settings
+        // UI with the native title bar; it has no tray icon, no notification
+        // window and closes normally via its title-bar X button.
+        if self.settings_only {
+            self.settings_root(ui);
+            if ctx.input(|i| i.viewport().visible()).unwrap_or(true) {
+                ctx.request_repaint_after(Duration::from_millis(350));
+            }
+            return;
+        }
 
         // Keep Windows 11 DWM corners in sync with the maximized state:
         // rounded while restored, square while maximized (so the window fills
@@ -5139,13 +6317,21 @@ fn app_icon() -> std::sync::Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
-    let autostart = is_autostart_launch(&std::env::args().skip(1).collect::<Vec<_>>());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let settings_mode = is_settings_launch(&args);
+    let autostart = !settings_mode && is_autostart_launch(&args);
 
     // Single instance: acquire the session-local mutex before eframe creates
-    // any window. The handle is intentionally kept alive until the process
-    // exits; the OS releases it on exit or crash.
-    let Some(_instance_mutex) = acquire_single_instance() else {
-        if !autostart {
+    // any window. The settings window uses its own mutex so it can run next
+    // to the main window. The handle is intentionally kept alive until the
+    // process exits; the OS releases it on exit or crash.
+    let instance = if settings_mode {
+        acquire_settings_instance()
+    } else {
+        acquire_single_instance()
+    };
+    let Some(_instance_mutex) = instance else {
+        if !settings_mode && !autostart {
             // A normal second launch asks the running instance to show its
             // main window instead of starting another process.
             let _ = tray::activate_existing();
@@ -5155,28 +6341,50 @@ fn main() -> eframe::Result {
         return Ok(());
     };
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("FileGuard — защита файлов")
-            .with_app_id("FileGuard")
-            .with_icon(app_icon())
-            .with_inner_size([1180.0, 600.0])
-            .with_min_inner_size([960.0, 540.0])
-            // The HKLM Run autostart entry passes `--autostart`: the GUI
-            // starts hidden in the notification area and is restored from the
-            // tray icon (or by a later normal launch). `with_visible(false)`
-            // is honoured by the vendored eframe patch (`vendor/eframe`),
-            // which keeps the window hidden after the first painted frame.
-            .with_visible(!autostart)
-            // Own client-side title bar and window buttons (see `title_bar`).
-            .with_decorations(false)
-            .with_resizable(true),
-        ..Default::default()
+    let options = if settings_mode {
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("FileGuard — Настройки (администратор)")
+                .with_app_id("FileGuardSettings")
+                .with_icon(app_icon())
+                .with_inner_size([840.0, 680.0])
+                .with_min_inner_size([720.0, 560.0])
+                .with_visible(true)
+                // Native title bar: the settings window is a normal separate
+                // administrator window, closed with its X button.
+                .with_decorations(true)
+                .with_resizable(true),
+            ..Default::default()
+        }
+    } else {
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("FileGuard — защита файлов")
+                .with_app_id("FileGuard")
+                .with_icon(app_icon())
+                .with_inner_size([1180.0, 600.0])
+                .with_min_inner_size([960.0, 540.0])
+                // The HKLM Run autostart entry passes `--autostart`: the GUI
+                // starts hidden in the notification area and is restored from
+                // the tray icon (or by a later normal launch).
+                // `with_visible(false)` is honoured by the vendored eframe
+                // patch (`vendor/eframe`), which keeps the window hidden after
+                // the first painted frame.
+                .with_visible(!autostart)
+                // Own client-side title bar and window buttons (see `title_bar`).
+                .with_decorations(false)
+                .with_resizable(true),
+            ..Default::default()
+        }
     };
     eframe::run_native(
-        "FileGuard",
+        if settings_mode {
+            "FileGuardSettings"
+        } else {
+            "FileGuard"
+        },
         options,
-        Box::new(|cc| Ok(Box::new(FileGuardApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(FileGuardApp::new(cc, settings_mode)))),
     )
 }
 
@@ -5231,7 +6439,11 @@ mod tray_tests {
         let mut s = Snapshot::default();
         s.connected = true;
         s.overview.protection_enabled = true;
-        let deny = ev("C:\\Program Files\\nodejs\\node.exe", "C:\\Users\\user\\Cookies", FG_DECISION_DENY);
+        let deny = ev(
+            "C:\\Program Files\\nodejs\\node.exe",
+            "C:\\Users\\user\\Cookies",
+            FG_DECISION_DENY,
+        );
         let allow = ev("python.exe", "C:\\FGTest\\Secret.txt", FG_DECISION_ALLOW);
         let mut ask = ev("powershell.exe", "C:\\FGTest\\dump.log", FG_DECISION_DENY);
         ask.flags = FG_EVENT_FLAG_NEEDS_CONFIRMATION;
@@ -5255,7 +6467,13 @@ mod tray_tests {
         s.connected = true;
         s.overview.protection_enabled = true;
         s.overview.recent = (0..12)
-            .map(|i| ev("cmd.exe", &format!("C:\\FGTest\\file{i}.txt"), FG_DECISION_DENY))
+            .map(|i| {
+                ev(
+                    "cmd.exe",
+                    &format!("C:\\FGTest\\file{i}.txt"),
+                    FG_DECISION_DENY,
+                )
+            })
             .collect();
         let info = tray_content(&s, "1 мин".to_string());
         let events = &info.recent;
@@ -5304,7 +6522,11 @@ mod launch_tests {
 
         // Service granted management (even to a non-elevated admin client):
         // allow and blacklist work directly.
-        for mode in [FG_MODE_ALLOW_LISTED, FG_MODE_DENY_LISTED, FG_MODE_TRUSTED_ONLY] {
+        for mode in [
+            FG_MODE_ALLOW_LISTED,
+            FG_MODE_DENY_LISTED,
+            FG_MODE_TRUSTED_ONLY,
+        ] {
             let (allow, deny, allow_tip, deny_tip) =
                 notif_button_flags(true, true, "cmd.exe", Some(mode), false);
             assert!(allow, "mode={mode}");
@@ -5312,20 +6534,42 @@ mod launch_tests {
             assert!(allow_tip.is_empty());
             assert!(deny_tip.is_empty());
         }
-        let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_ASK), true);
+        let (allow, deny, _, _) =
+            notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_ASK), true);
         assert!(allow);
         assert!(deny);
 
         // Disconnected or unknown rule disables both actions.
-        let (allow, deny, _, _) = notif_button_flags(true, false, "cmd.exe", Some(FG_MODE_ASK), true);
+        let (allow, deny, _, _) =
+            notif_button_flags(true, false, "cmd.exe", Some(FG_MODE_ASK), true);
         assert!(!allow);
         assert!(!deny);
         let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", None, true);
         assert!(!allow);
         assert!(!deny);
-        let (allow, deny, _, _) = notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_DENY_ALL), false);
+        let (allow, deny, _, _) =
+            notif_button_flags(true, true, "cmd.exe", Some(FG_MODE_DENY_ALL), false);
         assert!(!allow);
         assert!(!deny);
+    }
+
+    #[test]
+    fn settings_launch_flag_and_tabs_are_separate_from_main_pages() {
+        assert!(is_settings_launch(&args(&["--settings"])));
+        assert!(is_settings_launch(&args(&["--SETTINGS"])));
+        assert!(!is_settings_launch(&args(&["--autostart"])));
+        assert!(!is_settings_launch(&args(&[])));
+        assert!(!Page::ALL.iter().any(|p| p.title() == "Настройки"));
+        assert_eq!(Page::ALL.len(), 6);
+        assert_eq!(SettingsTab::ALL.len(), 3);
+        assert_eq!(SettingsTab::ALL[0].title(), "Защита");
+        assert_eq!(SettingsTab::ALL[1].title(), "Журнал событий");
+        assert_eq!(SettingsTab::ALL[2].title(), "Служба и драйвер");
+        for t in SettingsTab::ALL {
+            assert!(!t.hint().is_empty());
+        }
+        assert_eq!(EditorTab::ALL.len(), 4);
+        assert_eq!(EditorTab::ALL[3].title(), "Профили доступа");
     }
 }
 
@@ -5345,7 +6589,11 @@ mod notif_tests {
             reason: FG_REASON_DENY_ALL,
             timestamp_ms: 0,
             rule_name: "Секретная папка".to_string(),
-            rule_mode: Some(if kind == NotifKind::Ask { FG_MODE_ASK } else { FG_MODE_DENY_ALL }),
+            rule_mode: Some(if kind == NotifKind::Ask {
+                FG_MODE_ASK
+            } else {
+                FG_MODE_DENY_ALL
+            }),
             event_ids: vec![uid as i64],
             entries: (0..entries)
                 .map(|i| NotifEntry {
@@ -5633,6 +6881,7 @@ mod editor_tests {
         RuleEditor {
             kind: EditorKind::New,
             rule,
+            tab: EditorTab::General,
             new_process: String::new(),
             manual_path: String::new(),
             manual_kind: "folder".to_string(),
@@ -5647,10 +6896,26 @@ mod editor_tests {
     #[test]
     fn rule_path_coverage_matches_service_semantics() {
         assert!(editor_rule_path_covers(r"C:\Data", false, r"C:\Data"));
-        assert!(editor_rule_path_covers(r"C:\Data", false, r"C:\Data:stream"));
-        assert!(!editor_rule_path_covers(r"C:\Data", false, r"C:\Data\file.txt"));
-        assert!(editor_rule_path_covers(r"C:\Data", true, r"C:\Data\file.txt"));
-        assert!(editor_rule_path_covers(r"C:\Data", true, r"C:\Data\sub\deep.txt"));
+        assert!(editor_rule_path_covers(
+            r"C:\Data",
+            false,
+            r"C:\Data:stream"
+        ));
+        assert!(!editor_rule_path_covers(
+            r"C:\Data",
+            false,
+            r"C:\Data\file.txt"
+        ));
+        assert!(editor_rule_path_covers(
+            r"C:\Data",
+            true,
+            r"C:\Data\file.txt"
+        ));
+        assert!(editor_rule_path_covers(
+            r"C:\Data",
+            true,
+            r"C:\Data\sub\deep.txt"
+        ));
         assert!(!editor_rule_path_covers(r"C:\Data", true, r"C:\Database"));
         assert!(editor_rule_path_covers(r"D:\", true, r"D:\file.txt"));
     }
@@ -5720,7 +6985,8 @@ mod editor_tests {
         assert!(ed.error.as_deref().unwrap_or("").contains("Запретить всем"));
 
         let mut ed = editor_with(FG_MODE_ALLOW_LISTED, true, &[r"C:\Data"]);
-        ed.rule.processes_deny = vec![r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()];
+        ed.rule.processes_deny =
+            vec![r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()];
         ed.grant_paths = vec![r"C:\Data".to_string()];
         ed.grant_processes = vec!["chrome.exe".to_string()];
         assert!(!editor_add_profile(&mut ed));
@@ -5732,10 +6998,22 @@ mod editor_tests {
     fn pruning_drops_exceptions_outside_remaining_paths() {
         let mut ed = editor_with(FG_MODE_ASK, false, &[r"C:\Data", r"C:\Data\Keep"]);
         ed.rule.exceptions = vec![
-            RuleException { process: "a.exe".into(), path: r"C:\Data\x.txt".into() },
-            RuleException { process: "a.exe".into(), path: r"C:\Data\Keep\y.txt".into() },
-            RuleException { process: "a.exe".into(), path: r"C:\Data\Keep".into() },
-            RuleException { process: "a.exe".into(), path: r"C:\Data".into() },
+            RuleException {
+                process: "a.exe".into(),
+                path: r"C:\Data\x.txt".into(),
+            },
+            RuleException {
+                process: "a.exe".into(),
+                path: r"C:\Data\Keep\y.txt".into(),
+            },
+            RuleException {
+                process: "a.exe".into(),
+                path: r"C:\Data\Keep".into(),
+            },
+            RuleException {
+                process: "a.exe".into(),
+                path: r"C:\Data".into(),
+            },
         ];
         ed.grant_paths = vec![r"C:\Data".to_string(), r"C:\Other".to_string()];
         editor_prune_exceptions(&mut ed);
