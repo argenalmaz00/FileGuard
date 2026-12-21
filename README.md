@@ -72,7 +72,7 @@ powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1        # 
 powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1          # полный набор (запуск с повышением прав), 238 проверок
 powershell -ExecutionPolicy Bypass -File tests\nonadmin-checks.ps1    # ограничения для обычного пользователя (без прав администратора), 48 проверок
 powershell -ExecutionPolicy Bypass -File tests\scenarios\<сценарий>.ps1
-cargo test --workspace                                              # юнит-тесты всех крейтов (54: ядро 11, ABI 8, служба 6, GUI 29 — звук, трей, логика уведомлений и стопки, автозагрузка)
+cargo test --workspace                                              # юнит-тесты всех крейтов (58: ядро 11, ABI 8, служба 6, GUI 33 — звук, трей, логика уведомлений, стопки и отрисовки, автозагрузка)
 ```
 
 Каждая заявленная функция проверяется реальными файловыми операциями и реальными процессами (PowerShell, cmd, Python, Node.js, Chrome): блокировка считается подтверждённой, только если вызов ОС завершился ошибкой и содержимое не было получено. Демонстрационный сценарий `tests\scenarios\demo-gui.ps1` создаёт правила «Данные Chrome», «Документы отдела», «Загрузки», «Личные файлы Python», «Публичные файлы» и показательные события; `demo-cleanup.ps1` удаляет их.

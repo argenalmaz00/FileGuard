@@ -1267,6 +1267,47 @@ fn advance_notif_visibility(notifs: &mut [NotifItem], visible_count: usize, now:
     }
 }
 
+/// One-shot painted-pass gate for a minimized/occluded root window.
+///
+/// `App::logic` runs on every pass, including logic-only passes where eframe
+/// skips `ui` for a minimized window. When notification cards are pending in
+/// that state, `logic` asks for a painted pass (`RequestPaintWhileHidden`) so
+/// the notification viewport is created and advanced. Once `ui` has run, the
+/// next `logic` must not ask again: otherwise the forced repaint would re-arm
+/// itself on every painted pass and keep the minimized window spinning.
+#[derive(Default)]
+struct HiddenPaintGate {
+    /// A `RequestPaintWhileHidden` was sent and `ui` has not run since.
+    forced: bool,
+    /// `ui` ran in the previous pass.
+    ui_ran: bool,
+}
+
+impl HiddenPaintGate {
+    /// Called from `logic` with whether the root window is minimized with
+    /// pending notification cards. Returns `true` when a one-shot painted
+    /// pass must be requested; after a pass that reached `ui` it stays quiet
+    /// and only re-arms if a later pass turns out to be logic-only.
+    fn on_logic(&mut self, minimized_with_cards: bool) -> bool {
+        let ui_ran = std::mem::take(&mut self.ui_ran);
+        if !minimized_with_cards {
+            self.forced = false;
+            return false;
+        }
+        if ui_ran || self.forced {
+            return false;
+        }
+        self.forced = true;
+        true
+    }
+
+    /// Called from `ui` once a painted pass has actually run.
+    fn on_ui(&mut self) {
+        self.ui_ran = true;
+        self.forced = false;
+    }
+}
+
 fn short_op_name(op: u32) -> &'static str {
     match op {
         FG_OP_CREATE => "Открытие",
@@ -1657,10 +1698,9 @@ struct FileGuardApp {
     seen_event_id: i64,
     notifs: Vec<NotifItem>,
     notif_uid: u64,
-    /// Set by `logic` when a minimized/hidden root window has queued a
-    /// one-shot `RequestPaintWhileHidden`; cleared as soon as `ui` actually
-    /// runs so a repaint never causes a continuous full-rate loop.
-    hidden_paint_forced: bool,
+    /// One-shot paint request for a minimized/occluded root window while
+    /// notification cards are pending; see `HiddenPaintGate`.
+    hidden_paint: HiddenPaintGate,
     seen_pending: HashSet<i64>,
     muted_pending: HashSet<i64>,
     /// Start of the window slide-in animation while it is shown.
@@ -1723,7 +1763,7 @@ impl FileGuardApp {
                 })
                 .unwrap_or(0)
         };
-        let tray = tray::Tray::start(cc.egui_ctx.clone(), main_hwnd);
+        let tray = tray::Tray::start(cc.egui_ctx.clone());
         apply_dwm_corners(main_hwnd, false);
         Self {
             tx,
@@ -1734,7 +1774,7 @@ impl FileGuardApp {
             seen_event_id: 0,
             notifs: Vec::new(),
             notif_uid: 0,
-            hidden_paint_forced: false,
+            hidden_paint: HiddenPaintGate::default(),
             seen_pending: HashSet::new(),
             muted_pending: HashSet::new(),
             notif_enter: None,
@@ -4586,11 +4626,13 @@ fn setup_style(ctx: &egui::Context) {
 // ---------------------------------------------------------------------------
 
 impl eframe::App for FileGuardApp {
-    /// Runs on every pass, including passes where the main window is
-    /// minimized or occluded and eframe skips `ui`. This keeps the state
-    /// fresh in the background and, while notification cards exist, asks for
-    /// a painted pass so the notification viewport is created, advanced and
-    /// closed on time even with the main window minimized.
+    /// Runs on every pass, including logic-only passes where a minimized or
+    /// occluded main window makes eframe skip `ui`. This keeps the state
+    /// fresh in the background and, while notification cards are pending,
+    /// asks for a single painted pass so the notification viewport is
+    /// created, advanced and closed on time even with the main window
+    /// minimized. (A window hidden to the tray is still treated as visible by
+    /// winit/eframe, so its `ui` runs normally on wake-ups.)
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(s) = self.rx.try_recv() {
             self.apply_snapshot(s);
@@ -4601,24 +4643,18 @@ impl eframe::App for FileGuardApp {
         self.handle_tray(ctx);
 
         let visible = ctx.input(|i| i.viewport().visible()).unwrap_or(true);
-        if !visible && !self.notifs.is_empty() {
-            // One painted pass per wake-up: `ui` clears the flag below once
-            // it has run, so the next wake-up starts in logic again. While a
-            // card is shown, `show_notification_window` itself schedules the
-            // 200 ms countdown tick (or the next animation frame); this only
-            // lets that wake-up reach a painted pass instead of spinning.
-            if !self.hidden_paint_forced {
-                self.hidden_paint_forced = true;
-                ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-                ctx.request_repaint();
-            }
-        } else {
-            self.hidden_paint_forced = false;
+        let minimized_with_cards = !visible && !self.notifs.is_empty();
+        // A painted pass (`ui`) already schedules its own 200 ms countdown
+        // tick or animation frame, so the forced paint is only requested
+        // after a pass that did not reach `ui`.
+        if self.hidden_paint.on_logic(minimized_with_cards) {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.hidden_paint_forced = false;
+        self.hidden_paint.on_ui();
         let ctx = ui.ctx().clone();
 
         // Keep Windows 11 DWM corners in sync with the maximized state:
@@ -4667,8 +4703,14 @@ impl eframe::App for FileGuardApp {
         self.show_delete_confirm(&ctx);
 
         // Background worker sends new snapshots; repaint periodically even
-        // without user input so the data stays fresh.
-        ctx.request_repaint_after(Duration::from_millis(350));
+        // without user input so the data stays fresh. A minimized window is
+        // refreshed by the worker's own wake-ups (and by the notification
+        // countdown while it runs), so it does not need a 350 ms timer that
+        // would keep repainting it in the background.
+        let visible = ctx.input(|i| i.viewport().visible()).unwrap_or(true);
+        if visible {
+            ctx.request_repaint_after(Duration::from_millis(350));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -5068,5 +5110,100 @@ mod notif_tests {
         advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(600));
         assert!(q[0].leaving.is_none());
         assert!(q[0].visible_since.is_none());
+    }
+
+    #[test]
+    fn hidden_paint_gate_forces_one_pass_and_does_not_spin() {
+        let mut gate = HiddenPaintGate::default();
+        // Minimized window wakes up in logic-only mode: one paint is asked.
+        assert!(gate.on_logic(true));
+        // Repeated logic-only passes before the paint arrives stay quiet.
+        assert!(!gate.on_logic(true));
+        // The requested painted pass runs logic and then ui.
+        assert!(!gate.on_logic(true));
+        gate.on_ui();
+        // Subsequent painted passes (enter/slide animation, 200 ms countdown
+        // ticks, worker snapshots) never re-arm the forced paint.
+        for _ in 0..10 {
+            assert!(!gate.on_logic(true));
+            gate.on_ui();
+        }
+        // Without cards, or while the window is visible, nothing is forced.
+        assert!(!gate.on_logic(false));
+        gate.on_ui();
+        assert!(!gate.on_logic(false));
+    }
+
+    #[test]
+    fn hidden_paint_gate_rearms_only_after_a_logic_only_pass() {
+        let mut gate = HiddenPaintGate::default();
+        assert!(!gate.on_logic(false));
+
+        // A painted pass marks ui as run; the next logic call stays quiet.
+        gate.on_ui();
+        assert!(!gate.on_logic(true));
+
+        // That pass was logic-only (no ui followed), so the next one requests
+        // a painted pass again; then it stays quiet until ui actually runs.
+        assert!(gate.on_logic(true));
+        assert!(!gate.on_logic(true));
+        gate.on_ui();
+
+        // Normal minimized flow: logic-only requests a paint, the painted
+        // pass clears the request, following passes stay idle, and the next
+        // logic-only pass requests exactly one more paint.
+        let mut gate = HiddenPaintGate::default();
+        assert!(gate.on_logic(true));
+        assert!(!gate.on_logic(true));
+        gate.on_ui();
+        assert!(!gate.on_logic(true));
+        gate.on_ui();
+        assert!(!gate.on_logic(true));
+        gate.on_ui();
+    }
+
+    #[test]
+    fn notification_countdown_rounding_and_lifetime_boundary() {
+        assert_eq!(notif_remaining_secs(Duration::ZERO), 18);
+        assert_eq!(notif_remaining_secs(Duration::from_millis(500)), 18);
+        assert_eq!(notif_remaining_secs(Duration::from_millis(800)), 18);
+        assert_eq!(notif_remaining_secs(Duration::from_millis(1000)), 17);
+        assert_eq!(notif_remaining_secs(Duration::from_secs_f32(17.2)), 1);
+        assert_eq!(notif_remaining_secs(Duration::from_millis(17999)), 1);
+        assert_eq!(notif_remaining_secs(Duration::from_secs(18)), 0);
+        assert_eq!(notif_remaining_secs(Duration::from_secs(25)), 0);
+
+        let t0 = Instant::now();
+        let mut q = vec![card(1, NotifKind::Denied, 1)];
+        advance_notif_visibility(&mut q, 1, t0);
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_millis(800));
+        assert_eq!(q[0].remaining_secs, 18);
+        assert!(q[0].leaving.is_none());
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_millis(17_999));
+        assert_eq!(q[0].remaining_secs, 1);
+        assert!(q[0].leaving.is_none());
+        advance_notif_visibility(&mut q, 1, t0 + Duration::from_secs(18));
+        assert_eq!(q[0].remaining_secs, 0);
+        assert!(q[0].leaving.is_some());
+    }
+
+    #[test]
+    fn mixed_ask_and_denied_cards_tick_independently() {
+        let t0 = Instant::now();
+        let mut q = vec![card(1, NotifKind::Denied, 1), card(2, NotifKind::Ask, 1)];
+        advance_notif_visibility(&mut q, 2, t0);
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(10));
+        assert_eq!(q[0].remaining_secs, 8);
+        assert!(q[0].leaving.is_none());
+        assert_eq!(q[1].remaining_secs, 18);
+        assert!(q[1].leaving.is_none());
+        assert!(q[1].visible_since.is_none());
+        // Once the denial expires, the ask card is still waiting for a decision.
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(18));
+        assert!(q[0].leaving.is_some());
+        assert!(q[1].leaving.is_none());
+        advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(600));
+        assert!(q[1].leaving.is_none());
+        assert!(q[1].visible_since.is_none());
     }
 }

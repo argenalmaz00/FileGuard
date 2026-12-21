@@ -102,7 +102,7 @@ powershell -ExecutionPolicy Bypass -File tests\scenarios\demo-gui.ps1
 powershell -ExecutionPolicy Bypass -File tests\scenarios\demo-cleanup.ps1
 ```
 
-Подготовка фикстур: `tests\setup-fixture.ps1` (каталог `C:\FGTest`), `tests\setup-vhd.ps1` (виртуальный диск `E:`). Результаты основных тестов сохраняются в `tests\last-run.log`, `tests\last-run.json`, `tests\last-run.summary.txt` (полный набор — 238 проверок), проверок без администратора — в `tests\nonadmin-last-run.*` (48 проверок при установленной службе). Юнит-тесты: `cargo test --workspace` — 54 теста (ядро 11, ABI 8, служба 6, GUI 29, включая проверку встроенного звукового WAV, логики уведомлений и их стопки по высоте рабочей области, разбора `--autostart` и сообщения активации трея).
+Подготовка фикстур: `tests\setup-fixture.ps1` (каталог `C:\FGTest`), `tests\setup-vhd.ps1` (виртуальный диск `E:`). Результаты основных тестов сохраняются в `tests\last-run.log`, `tests\last-run.json`, `tests\last-run.summary.txt` (полный набор — 238 проверок), проверок без администратора — в `tests\nonadmin-last-run.*` (48 проверок при установленной службе). Юнит-тесты: `cargo test --workspace` — 58 тестов (ядро 11, ABI 8, служба 6, GUI 33, включая проверку встроенного звукового WAV, логики уведомлений, их стопки по высоте рабочей области и однократной отрисовки при свёрнутом окне, разбора `--autostart` и сообщения активации трея).
 
 Особенности PowerShell 5.1: скрипты с кириллицей должны быть в UTF-8 **с BOM** (в том числе `installer\install-service.ps1`, который выполняется установщиком); вывод нативных утилит с перенаправлением stderr требует `$ErrorActionPreference = 'Continue'` или `cmd /c ... 2>nul`.
 

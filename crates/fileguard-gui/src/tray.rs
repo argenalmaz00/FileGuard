@@ -59,7 +59,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UpdateLayeredWindow, ASFW_ANY, DI_NORMAL, HICON, HTTRANSPARENT, HWND_TOPMOST,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MA_NOACTIVATE, MF_STRING, MSG, SM_CXSCREEN,
     SM_CXSMICON, SM_CYSCREEN, SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_NULL,
     WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -374,8 +374,6 @@ impl Default for PopupState {
 struct TrayShared {
     /// Pending request for the main GUI thread (`ACTION_*`).
     action: AtomicU32,
-    /// HWND of the main FileGuard window (restore / hide).
-    main_hwnd: AtomicIsize,
     /// HWND of the hidden tray window.
     hwnd: AtomicIsize,
     /// HWND of the hidden layered popup window.
@@ -403,12 +401,10 @@ pub struct Tray {
 
 impl Tray {
     /// Starts the tray icon thread and waits until the hidden windows and the
-    /// notification-area icon have been created. `main_hwnd` is the native
-    /// handle of the eframe main window (used to restore it from the tray).
-    pub fn start(ctx: eframe::egui::Context, main_hwnd: isize) -> Option<Tray> {
+    /// notification-area icon have been created.
+    pub fn start(ctx: eframe::egui::Context) -> Option<Tray> {
         let shared = Arc::new(TrayShared {
             action: AtomicU32::new(ACTION_NONE),
-            main_hwnd: AtomicIsize::new(main_hwnd),
             hwnd: AtomicIsize::new(0),
             popup_hwnd: AtomicIsize::new(0),
             icon: AtomicIsize::new(0),
@@ -475,33 +471,41 @@ impl Tray {
             .unwrap_or(ACTION_NONE)
     }
 
-    /// Hides the main window (close button → tray).
+    /// Hides the main window to the notification area (close button). Uses
+    /// the egui viewport command rather than `ShowWindow(SW_HIDE)` so winit's
+    /// stored `VISIBLE` flag stays in sync; otherwise a later minimize or
+    /// maximize on a window restored from `--autostart` hides it again.
     pub fn hide_main_window(&self) {
         if let Some(shared) = SHARED.get() {
-            let hwnd = shared.main_hwnd.load(Ordering::SeqCst) as HWND;
-            if !hwnd.is_null() {
-                // SAFETY: `hwnd` is a live top-level window handle.
-                unsafe {
-                    ShowWindow(hwnd, SW_HIDE);
-                }
-                debug_log("main window hidden to tray");
-            }
+            shared
+                .ctx
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+            debug_log("main window hidden to tray");
         }
     }
 
-    /// Restores, shows and focuses the main window. `SW_RESTORE` both shows a
-    /// window hidden to the tray and un-minimizes an iconic one.
+    /// Shows, restores and focuses the main window.
+    ///
+    /// All transitions go through winit viewport commands, never raw
+    /// `ShowWindow`: an `--autostart` window is created with winit's stored
+    /// `VISIBLE` flag off, and a direct `ShowWindow(SW_RESTORE)` would leave
+    /// it off. Clicking "Свернуть" afterwards makes winit apply
+    /// `SW_MINIMIZE` and then `SW_HIDE` (because the flag still says
+    /// invisible), so the window vanished like it had been closed. The
+    /// commands run in order: show a tray-hidden window, un-minimize an
+    /// iconic one, then bring it to the foreground.
     pub fn show_main_window(&self) {
         if let Some(shared) = SHARED.get() {
-            let hwnd = shared.main_hwnd.load(Ordering::SeqCst) as HWND;
-            if !hwnd.is_null() {
-                // SAFETY: `hwnd` is a live top-level window handle.
-                unsafe {
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
-                }
-                debug_log("main window restored from tray");
-            }
+            shared
+                .ctx
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
+            shared
+                .ctx
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+            shared
+                .ctx
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+            debug_log("main window restored from tray");
         }
     }
 }
