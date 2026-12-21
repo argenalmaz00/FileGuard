@@ -2108,18 +2108,17 @@ impl PageIcon {
 }
 
 /// Geometry of one navigation-rail entry (logical points, relative to the
-/// entry's left edge): `[icon 20 px][ledger number][title/hint column]`. The
-/// icon sits near the left edge, the number and the text column follow to its
-/// right, and the text column ends 8 px before the rail edge (see
-/// [`paint_nav_line`], which elides the longest hints when needed).
+/// entry's left edge): `[icon 20 px][title/hint column]` — the ledger numbers
+/// 01–06 were removed, so the text column starts right after the icon. The
+/// text column ends 8 px before the rail edge (see [`paint_nav_line`], which
+/// elides overlong hints when the rail scroll bar appears).
 const NAV_ICON_X: f32 = 9.0;
 const NAV_ICON_SIZE: f32 = 20.0;
-const NAV_NUM_X: f32 = 35.0;
-const NAV_TEXT_X: f32 = 63.0;
+const NAV_TEXT_X: f32 = 35.0;
 
 /// Outer width of the navigation rail (including its 8 px side margins). The
-/// shifted text column still leaves a gap before the rail edge; the longest
-/// hint («Журнал в реальном времени») is elided with an ellipsis.
+/// text column after the icon leaves room for the longest hint («Журнал в
+/// реальном времени»), and the rail still ends 8 px before its edge.
 const NAV_RAIL_W: f32 = 214.0;
 
 /// Height of one navigation-rail entry.
@@ -4922,7 +4921,6 @@ impl FileGuardApp {
                                     fade_color(col_gold(), sel_t),
                                 );
                             }
-                            let no_col = if selected { col_gold_deep() } else { col_faint() };
                             let title_col = if selected { col_ink() } else { col_text() };
                             // Per-page vector icon: gold when the page is
                             // active, muted grey at rest, darkening on hover.
@@ -4939,13 +4937,6 @@ impl FileGuardApp {
                                 egui::vec2(NAV_ICON_SIZE, NAV_ICON_SIZE),
                             );
                             page_icon(painter, icon_rect, page, icon_col);
-                            painter.text(
-                                egui::pos2(rect.left() + NAV_NUM_X, rect.top() + 9.0),
-                                Align2::LEFT_TOP,
-                                page_number_for_title(page.title()),
-                                mono_font(10.0),
-                                no_col,
-                            );
                             let text_x = rect.left() + NAV_TEXT_X;
                             // Keep an 8 px breathing gap before the rail edge
                             // (and before the list scroll bar when it shows).
@@ -12424,17 +12415,15 @@ mod ui_tests {
     fn nav_entry_geometry_matches_the_shifted_icon_layout() {
         let content_w = NAV_RAIL_W - 16.0; // 8 px inner margins on both sides
         // The icon clears the 3 px gold active-index bar and ends before the
-        // ledger number; the number ends before the text column.
+        // title/hint column (the former 01–06 number column is gone).
         assert!(NAV_ICON_X >= 6.0);
         let icon_right = NAV_ICON_X + NAV_ICON_SIZE;
-        assert!(icon_right + 4.0 <= NAV_NUM_X, "number overlaps the icon");
-        let num_right = NAV_NUM_X + 14.0; // two monospace digits at 10 px
-        assert!(num_right + 4.0 <= NAV_TEXT_X, "text overlaps the number");
+        assert!(icon_right + 4.0 <= NAV_TEXT_X, "text overlaps the icon");
         // The icon is vertically centred in the entry; text starts near the top.
         assert!(NAV_ICON_SIZE <= NAV_ITEM_H);
         assert!(NAV_ICON_X + NAV_ICON_SIZE <= content_w);
-        // Even after the shift the text column keeps room for the hint inside
-        // the rail (8 px right padding plus the elision in paint_nav_line).
+        // The text column starts right after the icon and keeps room for the
+        // hint inside the rail (8 px right padding plus elision if needed).
         assert!(
             content_w - 8.0 - NAV_TEXT_X >= 110.0,
             "text column {} is too narrow",
