@@ -164,6 +164,9 @@ pub fn rule_summary(rule: &Rule) -> String {
     if !rule.processes_deny.is_empty() {
         summary.push_str(&format!(", в чёрном списке: {}", rule.processes_deny.len()));
     }
+    if !rule.exceptions.is_empty() {
+        summary.push_str(&format!(", профилей доступа: {}", rule.exceptions.len()));
+    }
     summary
 }
 
@@ -185,6 +188,21 @@ fn normalize_proc_list(list: &[String]) -> Result<Vec<String>, String> {
         return Err(format!("В правиле допустимо не более {FG_MAX_PROC_PATHS} процессов"));
     }
     Ok(out)
+}
+
+/// Trims, canonicalizes (full paths) and de-duplicates a single process
+/// entry. Bare executable names (for example `chrome.exe`) are kept as-is.
+fn normalize_proc_entry(raw: &str) -> Option<String> {
+    let t = raw.trim().trim_matches('"').trim();
+    if t.is_empty() {
+        return None;
+    }
+    let is_path = t.contains('\\') || t.contains('/') || t.contains(':');
+    if is_path {
+        normalize_dos_path(t).ok()
+    } else {
+        Some(t.to_string())
+    }
 }
 
 /// True when a rule process-list entry (`python.exe` or a full path) refers
@@ -251,6 +269,43 @@ pub fn normalize_rule(mut rule: Rule) -> Result<Rule, String> {
     // explicitly listed in the rule's main list is never also blacklisted.
     let allow = rule.processes.clone();
     rule.processes_deny.retain(|d| !allow.iter().any(|p| proc_entries_overlap(p, d)));
+
+    // Preconfigured per-object access profiles. Deny-all has no exceptions;
+    // every exception must stay inside a protected path of the rule and may
+    // not name a process from the explicit deny list.
+    let mut exceptions: Vec<RuleException> = Vec::new();
+    if rule.mode != FG_MODE_DENY_ALL {
+        for ex in &rule.exceptions {
+            let Some(process) = normalize_proc_entry(&ex.process) else {
+                return Err("В исключении доступа не указано приложение".into());
+            };
+            let raw_path = ex.path.trim().trim_matches('"').trim();
+            if raw_path.is_empty() {
+                return Err(format!("Для приложения «{process}» не указан путь исключения"));
+            }
+            let path = normalize_dos_path(raw_path)?;
+            if !rule_covers_path(&rule, &path) {
+                return Err(format!(
+                    "Исключение для «{process}» указывает на объект вне защищаемых путей правила: {path}"
+                ));
+            }
+            if rule.processes_deny.iter().any(|d| proc_entries_overlap(d, &process)) {
+                return Err(format!(
+                    "Приложение «{process}» внесено в чёрный список правила и не может иметь исключений"
+                ));
+            }
+            if !exceptions
+                .iter()
+                .any(|x: &RuleException| x.path.eq_ignore_ascii_case(&path) && proc_entries_overlap(&x.process, &process))
+            {
+                exceptions.push(RuleException { process, path });
+            }
+        }
+        if exceptions.len() > FG_MAX_EXCEPTIONS as usize {
+            return Err(format!("В правиле допустимо не более {FG_MAX_EXCEPTIONS} исключений доступа"));
+        }
+    }
+    rule.exceptions = exceptions;
     Ok(rule)
 }
 
@@ -304,6 +359,17 @@ impl Core {
         } else {
             Some(e.to_string())
         }
+    }
+
+    fn ensure_exception_budget(&self, rule_id: Option<u32>, new_count: usize) -> Result<(), String> {
+        let existing = self.storage.list_all_exceptions()?;
+        let others = existing.iter().filter(|(rid, _, _)| Some(*rid) != rule_id).count();
+        if others + new_count > FG_MAX_EXCEPTIONS as usize {
+            return Err(format!(
+                "Достигнут общий предел в {FG_MAX_EXCEPTIONS} исключений доступа (у других правил уже {others})"
+            ));
+        }
+        Ok(())
     }
 
     fn push_rule(port: &DriverPort, rule: &Rule) -> Result<(), String> {
@@ -601,6 +667,7 @@ impl Core {
             return Err(format!("Достигнут предел в {FG_MAX_RULES} правил"));
         }
         let rule = normalize_rule(rule)?;
+        self.ensure_exception_budget(None, rule.exceptions.len())?;
         let stored = self.storage.add_rule(rule)?;
         let sync = self.push_all();
         self.storage.add_audit(
@@ -619,6 +686,7 @@ impl Core {
             return Err("Не указан идентификатор правила".into());
         }
         let rule = normalize_rule(rule)?;
+        self.ensure_exception_budget(Some(rule.id), rule.exceptions.len())?;
         let stored = self.storage.update_rule(rule)?;
         let sync = self.push_all();
         self.storage.add_audit(
@@ -694,12 +762,13 @@ impl Core {
                 rule.processes.push(p.clone());
             }
         }
+        // Whole-rule access makes per-object exceptions redundant.
+        rule.exceptions.retain(|ex| !proc_entries_overlap(&ex.process, &p));
         let rule = normalize_rule(rule)?;
         let stored = self.storage.update_rule(rule)?;
         // The user answered the prompt for this application: all pending
         // notifications of this rule raised by it are now handled.
         let _ = self.storage.ack_confirmations_for_process(rule_id, &p);
-        // Whole-rule access makes per-object exceptions redundant.
         let _ = self.storage.remove_exceptions_for_process(rule_id, &p)?;
         let sync = self.push_all();
         self.storage.add_audit(
@@ -735,11 +804,13 @@ impl Core {
             }
             rule.processes_deny.push(p.clone());
         }
+        // Blacklisting the application revokes every per-object exception it
+        // had for this rule; drop them before normalization (a denied process
+        // may not keep exceptions).
+        rule.exceptions.retain(|ex| !proc_entries_overlap(&ex.process, &p));
         let rule = normalize_rule(rule)?;
         let stored = self.storage.update_rule(rule)?;
         let _ = self.storage.ack_confirmations_for_process(rule_id, &p);
-        // Blacklisting the application revokes every per-object exception it
-        // had for this rule.
         let _ = self.storage.remove_exceptions_for_process(rule_id, &p)?;
         let sync = self.push_all();
         self.storage.add_audit(
@@ -917,5 +988,72 @@ impl Core {
             return Err(format!("Настройки сохранены, но не применены в драйвере: {e}"));
         }
         Ok(saved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(mode: u32, recursive: bool, paths: &[&str]) -> Rule {
+        Rule {
+            name: "Профиль".into(),
+            mode,
+            access_mask: FG_ACCESS_ALL,
+            recursive,
+            enabled: true,
+            paths: paths.iter().map(|p| PathEntry::new(*p, "folder")).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn normalize_rule_validates_and_dedups_preconfigured_exceptions() {
+        let mut r = rule(FG_MODE_ALLOW_LISTED, true, &[r"C:\Data"]);
+        r.exceptions = vec![
+            RuleException { process: "chrome.exe".into(), path: r"C:\Data".into() },
+            RuleException {
+                process: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                path: r"C:\Data\Docs".into(),
+            },
+            // Same object + same application (bare vs full path) as the first.
+            RuleException {
+                process: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                path: r"c:\data".into(),
+            },
+        ];
+        let ok = normalize_rule(r).expect("valid profile");
+        assert_eq!(ok.exceptions.len(), 2);
+        assert_eq!(ok.exceptions[0].process, "chrome.exe");
+        assert_eq!(ok.exceptions[0].path, r"C:\Data");
+        assert_eq!(ok.exceptions[1].path, r"C:\Data\Docs");
+    }
+
+    #[test]
+    fn normalize_rule_rejects_exceptions_outside_paths_or_for_denied_apps() {
+        let mut r = rule(FG_MODE_ALLOW_LISTED, true, &[r"C:\Data"]);
+        r.exceptions = vec![RuleException { process: "chrome.exe".into(), path: r"C:\Other".into() }];
+        assert!(normalize_rule(r).unwrap_err().contains("вне защищаемых путей"));
+
+        // Non-recursive rule covers only the exact folder (and its ADS).
+        let mut r = rule(FG_MODE_ALLOW_LISTED, false, &[r"C:\Data"]);
+        r.exceptions = vec![RuleException {
+            process: "chrome.exe".into(),
+            path: r"C:\Data\x.txt".into(),
+        }];
+        assert!(normalize_rule(r).unwrap_err().contains("вне защищаемых путей"));
+
+        let mut r = rule(FG_MODE_ALLOW_LISTED, true, &[r"C:\Data"]);
+        r.exceptions = vec![RuleException { process: "chrome.exe".into(), path: r"C:\Data".into() }];
+        r.processes_deny = vec![r"C:\Tools\chrome.exe".into()];
+        assert!(normalize_rule(r).unwrap_err().contains("чёрный список"));
+    }
+
+    #[test]
+    fn normalize_rule_drops_exceptions_in_deny_all_mode() {
+        let mut r = rule(FG_MODE_DENY_ALL, true, &[r"C:\Data"]);
+        r.exceptions = vec![RuleException { process: "chrome.exe".into(), path: r"C:\Data".into() }];
+        let ok = normalize_rule(r).expect("deny-all rule");
+        assert!(ok.exceptions.is_empty());
     }
 }

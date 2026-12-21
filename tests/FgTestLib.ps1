@@ -75,6 +75,7 @@ function Add-FgRule {
         [string]$Kind = 'folder',
         [string[]]$Processes = @(),
         [string[]]$ProcessesDeny = @(),
+        [object[]]$Exceptions = @(),
         [switch]$Disabled
     )
     $pathObjs = @()
@@ -90,6 +91,7 @@ function Add-FgRule {
         paths          = $pathObjs
         processes      = @($Processes)
         processes_deny = @($ProcessesDeny)
+        exceptions     = @($Exceptions)
     }
     $stored = Invoke-Fg -Method 'add_rule' -Params $rule
     # let the worker apply it in the driver (push is synchronous in add_rule)

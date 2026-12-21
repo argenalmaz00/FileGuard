@@ -353,6 +353,31 @@ static BOOLEAN FgGetDestinationPath(
     return TRUE;
 }
 
+static FLT_PREOP_CALLBACK_STATUS FgDecideProtectedRename(
+    _Inout_ PFLT_CALLBACK_DATA Data,
+    _In_ PUNICODE_STRING SourcePath)
+{
+    PEPROCESS proc;
+    ULONG pid;
+    FG_EVAL_RESULT res;
+
+    proc = FltGetRequestorProcess(Data);
+    if (proc == NULL) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    pid = FltGetRequestorProcessId(Data);
+    if (pid == 0) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    res = FgEvaluateProtectedRename(SourcePath, proc, pid, (ULONG)(ULONG_PTR)PsGetCurrentThreadId());
+    if (res.Decision == FG_DECISION_DENY) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
+    }
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
 static FLT_PREOP_CALLBACK_STATUS FgPreSetInformation(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
@@ -423,6 +448,15 @@ static FLT_PREOP_CALLBACK_STATUS FgPreSetInformation(
             goto done;
         }
         ret = FgDecideAndComplete(Data, &destInfo->Name, mask, FG_OP_SET_INFO);
+        if (ret != FLT_PREOP_COMPLETE) {
+            /*
+             * Moving a directory also moves every protected object below
+             * it: renaming an ancestor of a protected rule path is denied so
+             * the protection cannot be side-stepped by moving the parent
+             * folder to a different path.
+             */
+            ret = FgDecideProtectedRename(Data, &nameInfo->Name);
+        }
     }
 
 done:

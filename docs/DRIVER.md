@@ -7,7 +7,7 @@
 | `FileGuardFilter.c` | точка входа `DriverEntry`, `FltRegisterFilter`, pre-callbacks (`FgPreCreate`, `FgPreReadWrite`, `FgPreSetInformation`, `FgPreDirectoryControl`), фильтрация paging I/O, завершение запроса с `STATUS_ACCESS_DENIED` |
 | `policy.c` | таблица правил и процессов, выбор правила, вычисление решения, кольцевой буфер событий, захват SID пользователя |
 | `comm.c` | порт связи `\FileGuardFilterPort`, проверка `FG_CONNECT_MAGIC`, DACL, обработка команд `FilterSendMessage` |
-| `fg_abi.h` | общий ABI v4 (синхронизирован с `crates\fileguard-protocol\src\abi.rs`) |
+| `fg_abi.h` | общий ABI v5 (синхронизирован с `crates\fileguard-protocol\src\abi.rs`) |
 | `fg.h` | внутренние структуры и прототипы |
 | `FileGuardFilter.inf` | INF-описание для установки (класс ActivityMonitor, высота 370030) |
 
@@ -23,7 +23,7 @@
 |---|---|---|
 | `FgPreCreate` | `IRP_MJ_CREATE` | Классифицирует `DesiredAccess` и `CreateDisposition` в биты `WRITE`, `DELETE`, `RENAME`, `CREATE`, `SET_ATTR`, `READ`, `LIST_DIR`; вычисляет решение по правилу |
 | `FgPreReadWrite` | `IRP_MJ_READ`, `IRP_MJ_WRITE` | Проверяет чтение/запись по уже открытому объекту (например, для дескрипторов, открытых до включения правила или для memory-mapped I/O) |
-| `FgPreSetInformation` | `IRP_MJ_SET_INFORMATION` | `Disposition`/`DispositionEx` → `DELETE`; `Rename`/`RenameEx` → `RENAME` (проверяются и источник, и назначение; неразрешимое назначение → запрет); `Basic`/`ShortName` → `SET_ATTR`; `EndOfFile`/`Allocation`/`ValidDataLength` → `WRITE` |
+| `FgPreSetInformation` | `IRP_MJ_SET_INFORMATION` | `Disposition`/`DispositionEx` → `DELETE`; `Rename`/`RenameEx`/`Link` → `RENAME` (проверяются источник, назначение и запрет переименования предка защищённого пути, v5; неразрешимое назначение → запрет); `Basic`/`ShortName` → `SET_ATTR`; `EndOfFile`/`Allocation`/`ValidDataLength` → `WRITE` |
 | `FgPreDirectoryControl` | `IRP_MJ_DIRECTORY_CONTROL` | Листинг каталога → `LIST_DIR` |
 
 `FgCanInspect` пропускает запрос только если:
@@ -44,7 +44,7 @@
 
 ## Правила и выбор
 
-- В таблице до 256 правил (`FG_MAX_RULES`), до 8 путей в правиле (`FG_MAX_RULE_PATHS`), до 2048 записей процессов (`FG_MAX_PROCS`, включая обычные списки и явные чёрные списки), до 16 приложений на правило, до 512 точечных исключений (`FG_MAX_EXCEPTIONS`).
+- В таблице до 256 правил (`FG_MAX_RULES`), до 8 путей в правиле (`FG_MAX_RULE_PATHS`), до 2048 записей процессов (`FG_MAX_PROCS`, включая обычные списки и явные чёрные списки), до 16 приложений на правило, до 512 точечных исключений (`FG_MAX_EXCEPTIONS`), включая заранее заданные профили доступа.
 - Правило: `Id`, `Mode` (1..5), `AccessMask` (биты операций), `Flags` (`ENABLED = 1`, `RECURSIVE = 2`), набор путей в NT-форме (`\Device\HarddiskVolumeN\...`).
 - Выбор правила (`FgFindRuleLocked`): перебираются включённые правила, у которых `(AccessMask & RequestedMask) != 0`; из совпавших путей выбирается **самый длинный**; соответствующее правило побеждает (вложенное правило перекрывает родительское).
 - Совпадение пути (`FgPathMatches`): без учёта регистра; точное совпадение объекта или (при `RECURSIVE`) потомок через `\`; для точного объекта допускается ADS-суффикс (`:stream`).
@@ -52,6 +52,13 @@
   1. если режим правила не 1 и для процесса из образа запроса есть точечное исключение на целевой путь (сравнение процесса как в списках правила, путь — с учётом рекурсии) → **разрешить**;
   2. иначе если процесс в явном чёрном списке правила (`SET_DENY_PROCS`) → **запретить** (`PROCESS_DENIED`) — чёрный список перекрывает исключения и все режимы;
   3. иначе решение по матрице режима и обычному списку процессов правила.
+
+## Защита от переименования предков (ABI v5)
+
+- `FileRenameInformation*`/`FileLinkInformation*` перемещают исходный каталог вместе со всем содержимым. Если исходный путь является **строгим предком** пути включённого правила, у которого в `AccessMask` есть `FG_ACCESS_RENAME` (8), запрос запрещается с `STATUS_ACCESS_DENIED` и причиной `FG_REASON_PROTECTED_ANCESTOR = 6`.
+- Проверка (`FgEvaluateProtectedRename`/`FgPathIsStrictAncestor`): путь правила `P` — строгий потомок исходного пути `S`, если `S` (без завершающих `\`) — регистронезависимый префикс `P` и следующий символ `P` равен `\`. Например, при защите `D:\out\data\folder` запрещено переименование `D:\out\data` и `D:\out`; защищённый объект `D:\out\data\folder` проверяется обычным правилом по источнику, а назначение — отдельно. Переименование посторонних папок и объектов внутри защищённой папки не затрагивается.
+- Запрет действует для всех режимов, списков процессов и точечных исключений (профилей): исключение не может разрешить перенос защищённого объекта через переименование предка. Событие (`FG_OP_SET_INFO`, маска `RENAME`, путь — переименовываемый предок) пишется в кольцевой буфер с причиной 6.
+- Исключения (в т.ч. заранее заданные в правиле профили) — это те же тройки `(rule, process, path)` в таблице ядра; отдельных команд ABI для профилей не требуется: служба сохраняет их в `rule_exceptions` и отправляет `CLEAR_EXCEPTIONS` + `ADD_EXCEPTION`. В `AccessMask` правила по-прежнему до 8 путей (`FG_MAX_RULE_PATHS`).
 
 ## Точечные исключения (ABI v4)
 
@@ -84,7 +91,7 @@
 
 ## Атрибуция пользователя (ABI v2+)
 
-- `FG_EVENT` дополнен полями `UserSidLength` (смещение 2128) и `UserSid[68]` (смещение 2132); размер структуры — 2200 байт, текущая версия ABI — 4 (`FG_ABI_VERSION = 4`, v2 добавила SID, v3 — чёрные списки, v4 — исключения).
+- `FG_EVENT` дополнен полями `UserSidLength` (смещение 2128) и `UserSid[68]` (смещение 2132); размер структуры — 2200 байт, текущая версия ABI — 5 (`FG_ABI_VERSION = 5`, v2 добавила SID, v3 — чёрные списки, v4 — исключения, v5 — защиту от переименования предков и причину `PROTECTED_ANCESTOR = 6`).
 - В `FgRecordEvent` (до взятия `g_EventLock`) вызывается `FgCaptureUserSid`:
   - только при `KeGetCurrentIrql() == PASSIVE_LEVEL` (иначе SID пустой);
   - `SeCaptureSubjectContext(&subject)` — тот же контекст субъекта, который использует I/O Manager для проверки доступа;

@@ -168,7 +168,7 @@ try {
         $info = Invoke-Fg -Method 'get_service_info'
         Assert-True 'get_service_info: пути и версия' ($info.version -and $info.db_path -like '*fileguard.db' -and $info.data_dir -like '*FileGuard') ("db=$($info.db_path)")
         $ov = Invoke-Fg -Method 'get_overview'
-        Assert-True 'get_overview: драйвер подключён (ABI v4)' ($ov.driver.connected -eq $true -and $ov.driver.abi_version -eq 4) ("rules=$($ov.driver.rule_count) enabled=$($ov.driver.enabled) abi=$($ov.driver.abi_version)")
+        Assert-True 'get_overview: драйвер подключён (ABI v5)' ($ov.driver.connected -eq $true -and $ov.driver.abi_version -eq 5) ("rules=$($ov.driver.rule_count) enabled=$($ov.driver.enabled) abi=$($ov.driver.abi_version)")
         Assert-True 'get_overview: счётчики соответствуют драйверу' ($ov.driver.rule_count -eq 0 -and $ov.total_rules -eq 0 -and $ov.protection_enabled -eq $true)
         $st = Invoke-Fg -Method 'get_stats' -Params @{}
         Assert-True 'get_stats: согласованность total = allowed + blocked' ($st.total -eq ($st.allowed + $st.blocked)) ("total=$($st.total) allowed=$($st.allowed) blocked=$($st.blocked)")
@@ -219,6 +219,33 @@ try {
         Assert-True 'в событии указаны процесс, PID, правило, причина, маска' ($null -ne $ev -and $ev.process -like '*powershell.exe' -and $ev.pid -gt 4 -and $ev.rule_id -eq $r1.id -and $ev.reason -eq 1 -and ($ev.access_mask -band 1) -ne 0) ("proc=$($ev.process) pid=$($ev.pid) reason=$($ev.reason) mask=$($ev.access_mask)")
         $ov = Invoke-Fg -Method 'get_overview'
         Assert-True 'счётчики драйвера/службы увеличились' ($ov.driver.total_blocked -gt 0 -and $ov.events_blocked -gt 0) ("driver_blocked=$($ov.driver.total_blocked) db_blocked=$($ov.events_blocked)")
+    }
+
+    # ============================================ 1b. protected ancestor rename
+    if (-not (Skip 'DenyAll')) {
+        Section '1b. Переименование родительской папки защищённого объекта (ABI v5)'
+        Clear-FgRules | Out-Null
+        $ancOuter = "$root\Public\AncOuter"
+        $ancMid = "$ancOuter\Mid"
+        $ancInner = "$ancMid\Inner"
+        $ancFile = "$ancInner\keep.txt"
+        $ancFree = "$root\Public\AncFree"
+        New-Item -ItemType Directory -Force $ancInner | Out-Null
+        New-Item -ItemType Directory -Force $ancFree | Out-Null
+        [System.IO.File]::WriteAllText($ancFile, 'ANCESTOR GUARD', (New-Object System.Text.UTF8Encoding($false)))
+        $ra = Add-FgRule -Name 'Защита вложенного файла' -Mode 1 -AccessMask 127 -Paths @($ancFile) -Kind 'file'
+        Wait-DriverRuleCount 1 | Out-Null
+
+        Assert-Denied 'переименование ближайшей родительской папки защищённого файла запрещено' { Rename-Item -LiteralPath $ancMid -NewName 'MidMoved' -ErrorAction Stop }
+        Assert-True 'после отказа ближайшая родительская папка и файл на месте' ((Test-Path -LiteralPath $ancFile) -and -not (Test-Path -LiteralPath "$ancOuter\MidMoved")) ("file=$(Test-Path -LiteralPath $ancFile) moved=$(Test-Path -LiteralPath "$ancOuter\MidMoved")")
+        Assert-Denied 'переименование дедушки защищённого файла запрещено' { Rename-Item -LiteralPath $ancOuter -NewName 'AncOuterMoved' -ErrorAction Stop }
+        Assert-True 'после отказа дедушка и полный путь файла на месте' ((Test-Path -LiteralPath $ancFile) -and -not (Test-Path -LiteralPath "$root\Public\AncOuterMoved")) ("file=$(Test-Path -LiteralPath $ancFile) moved=$(Test-Path -LiteralPath "$root\Public\AncOuterMoved")")
+        $evAnc = Wait-EventWhere @{ rule_id = $ra.id; decision = 1; limit = 30 } { $_.reason -eq 6 -and $_.path -ieq $ancOuter -and ($_.access_mask -band 8) -ne 0 }
+        Assert-True 'отказ переименования предка записан с причиной 6 и маской RENAME (8)' ($null -ne $evAnc -and $evAnc.operation -eq 4) ("id=$($evAnc.id) reason=$($evAnc.reason) mask=$($evAnc.access_mask) op=$($evAnc.operation)")
+        Assert-Allowed 'контроль: переименование незащищённой соседней папки разрешено' { Rename-Item -LiteralPath $ancFree -NewName 'AncFree2' -ErrorAction Stop; Rename-Item -LiteralPath "$root\Public\AncFree2" -NewName 'AncFree' -ErrorAction Stop; 'ok' }
+
+        Remove-FgRule -Id $ra.id
+        Remove-Item -LiteralPath $ancOuter, $ancFree -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     # ============================================================ 2. bypass
@@ -542,6 +569,71 @@ try {
         $auditAp = Invoke-Fg -Method 'list_audit' -Params @{ limit = 100 }
         Assert-True 'allow_paths: действие записано в журнал изменений' (@($auditAp | Where-Object { $_.action -eq 'Разрешён доступ к выбранным объектам' }).Count -ge 1)
         Clear-FgRules | Out-Null
+    }
+
+    # ==================================== 4d. preconfigured access profiles
+    if (-not (Skip 'Profiles')) {
+        Section '4d. Профили доступа, заранее заданные в правиле (ABI v5)'
+        Clear-FgRules | Out-Null
+        $profDir = "$root\Public\ProfileDir"
+        $profA = "$profDir\a.txt"
+        $profB = "$profDir\b.txt"
+        $profC = "$profDir\c.txt"
+        New-Item -ItemType Directory -Force $profDir | Out-Null
+        foreach ($fp in @($profA, $profB, $profC)) {
+            [System.IO.File]::WriteAllText($fp, "PROFILE DATA $([IO.Path]::GetFileName($fp))", (New-Object System.Text.UTF8Encoding($false)))
+        }
+        $profPy = 'C:\Program Files\Python315\python.exe'
+        $prof = Add-FgRule -Name 'Профили доступа' -Mode 2 -AccessMask 127 -Paths @($profDir) -Exceptions @(
+            @{ process = $profPy; path = $profA },
+            @{ process = $profPy; path = $profB },
+            @{ process = 'cmd.exe'; path = $profA }
+        )
+        Wait-DriverRuleCount 1 | Out-Null
+        Assert-True 'профили: правило сохранило три исключения (2 приложения, 2 объекта)' (@($prof.exceptions).Count -eq 3 -and @($prof.exceptions | Where-Object { $_.process -ieq $profPy }).Count -eq 2 -and @($prof.exceptions | Where-Object { $_.process -ieq 'cmd.exe' }).Count -eq 1) ("exceptions=$(@($prof.exceptions).Count)")
+
+        $pa1 = Invoke-Native $profPy @('-c', "print(open(r'$profA', encoding='utf-8').read().strip())")
+        $pb1 = Invoke-Native $profPy @('-c', "print(open(r'$profB', encoding='utf-8').read().strip())")
+        $pc1 = Invoke-Native $profPy @('-c', "print(open(r'$profC', encoding='utf-8').read().strip())")
+        Assert-True 'профиль python: отмеченные файлы A и B открываются, неотмеченный C запрещён' ($pa1.Exit -eq 0 -and $pa1.Out -match 'PROFILE DATA a.txt' -and $pb1.Exit -eq 0 -and $pb1.Out -match 'PROFILE DATA b.txt' -and $pc1.Exit -ne 0) ("a=$($pa1.Exit) b=$($pb1.Exit) c=$($pc1.Exit)")
+        $evProf = Wait-EventWhere @{ rule_id = $prof.id; decision = 1; limit = 20 } { $_.process -like '*python.exe' -and $_.path -ieq $profC -and $_.reason -eq 2 }
+        Assert-True 'профиль python: доступ к неотмеченному файлу C запрещён с причиной NOT_LISTED' ($null -ne $evProf) ("id=$($evProf.id) reason=$($evProf.reason)")
+
+        $ca1 = Invoke-Native 'cmd.exe' @('/c', "more < `"$profA`"")
+        $cb1 = Invoke-Native 'cmd.exe' @('/c', "more < `"$profB`"")
+        Assert-True 'профиль cmd: файл A разрешён, файл B (другому приложению не выдан) запрещён' ($ca1.Exit -eq 0 -and $ca1.Out -match 'PROFILE DATA a.txt' -and $cb1.Exit -ne 0) ("a=$($ca1.Exit) b=$($cb1.Exit) outA=$($ca1.Out) errB=$($cb1.Out)")
+        $psProf = Invoke-Captured { [System.IO.File]::ReadAllText($profA) }
+        Assert-True 'профиль: приложение вне профиля (powershell) получает отказ' (-not $psProf.Ok) ("error=$($psProf.Error)")
+
+        # Removing the exceptions returns the rule to its plain mode-2 behaviour.
+        $profNow = Get-Rule $prof.id
+        $profNow.exceptions = @()
+        $profUpd = Update-FgRule $profNow
+        $pa2 = Invoke-Native $profPy @('-c', "print(open(r'$profA', encoding='utf-8').read().strip())")
+        Assert-True 'профили: после очистки исключений приложение снова блокируется (NOT_LISTED)' (@($profUpd.exceptions).Count -eq 0 -and $pa2.Exit -ne 0) ("exceptions=$(@($profUpd.exceptions).Count) exit=$($pa2.Exit)")
+
+        # Exceptions must stay inside the protected paths of their rule.
+        $badProf = Invoke-FgRpc -Method 'add_rule' -Params @{
+            name = 'Плохой профиль'; mode = 2; access_mask = 127; recursive = $true; enabled = $true
+            paths = @(@{ path = $profDir; kind = 'folder' })
+            processes = @(); processes_deny = @()
+            exceptions = @(@{ process = $profPy; path = "$root\Secret\secret.txt" })
+        }
+        Assert-True 'профили: исключение вне защищаемых путей правила отклонено' ($badProf.ok -eq $false -and $badProf.error -match 'вне защищаемых') ("error=$($badProf.error)")
+
+        # A process from the explicit deny list cannot also have an exception.
+        $profNow = Get-Rule $prof.id
+        $profNow.exceptions = @(@{ process = $profPy; path = $profA })
+        $profNow.processes_deny = @($profPy)
+        $badDenyProf = Invoke-FgRpc -Method 'update_rule' -Params $profNow
+        Assert-True 'профили: исключение для приложения из чёрного списка отклонено' ($badDenyProf.ok -eq $false -and $badDenyProf.error -match 'чёрный список') ("error=$($badDenyProf.error)")
+
+        # Deny-all ignores/clears preconfigured exceptions.
+        $denProf = Add-FgRule -Name 'Профиль в запрете всем' -Mode 1 -AccessMask 127 -Paths @($profDir) -Exceptions @(@{ process = $profPy; path = $profA })
+        Assert-True 'профили: в режиме «Запретить всем» исключения не сохраняются' (@($denProf.exceptions).Count -eq 0) ("exceptions=$(@($denProf.exceptions).Count)")
+
+        Clear-FgRules | Out-Null
+        Remove-Item -LiteralPath $profDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     # ============================================== 5. masks / scope / paths

@@ -855,6 +855,11 @@ struct RuleEditor {
     new_process: String,
     manual_path: String,
     manual_kind: String,
+    /// Protected objects ticked for the access profile being composed.
+    grant_paths: Vec<String>,
+    /// Applications selected for the access profile being composed.
+    grant_processes: Vec<String>,
+    new_grant_process: String,
     error: Option<String>,
     pending_op: Option<u64>,
 }
@@ -2405,6 +2410,9 @@ impl FileGuardApp {
             new_process: String::new(),
             manual_path: String::new(),
             manual_kind: "folder".to_string(),
+            grant_paths: Vec::new(),
+            grant_processes: Vec::new(),
+            new_grant_process: String::new(),
             error: None,
             pending_op: None,
         });
@@ -2418,6 +2426,9 @@ impl FileGuardApp {
                 new_process: String::new(),
                 manual_path: String::new(),
                 manual_kind: "folder".to_string(),
+                grant_paths: Vec::new(),
+                grant_processes: Vec::new(),
+                new_grant_process: String::new(),
                 error: None,
                 pending_op: None,
             });
@@ -2929,11 +2940,17 @@ impl FileGuardApp {
         for rule in &snap.rules {
             if !query.is_empty() {
                 let hay = format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {}",
                     rule.name.to_lowercase(),
                     rule.paths.iter().map(|p| p.path.to_lowercase()).collect::<Vec<_>>().join(" "),
                     rule.processes.join(" ").to_lowercase(),
-                    rule.processes_deny.join(" ").to_lowercase()
+                    rule.processes_deny.join(" ").to_lowercase(),
+                    rule.exceptions
+                        .iter()
+                        .map(|e| format!("{} {}", e.process, e.path))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase()
                 );
                 if !hay.contains(&query) {
                     continue;
@@ -3019,6 +3036,33 @@ impl FileGuardApp {
                         ui.horizontal_wrapped(|ui| {
                             for p in &rule.processes_deny {
                                 badge(ui, p, Color32::from_rgb(254, 202, 202), Color32::from_rgb(127, 29, 29));
+                            }
+                        });
+                        ui.end_row();
+                    }
+
+                    if !rule.exceptions.is_empty() {
+                        let mut profile_procs: Vec<&str> = Vec::new();
+                        for ex in &rule.exceptions {
+                            if !profile_procs.iter().any(|p| editor_proc_overlap(p, &ex.process)) {
+                                profile_procs.push(&ex.process);
+                            }
+                        }
+                        ui.label(RichText::new("Профили доступа").size(12.5).color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            for proc_name in profile_procs {
+                                let paths: Vec<&str> = rule
+                                    .exceptions
+                                    .iter()
+                                    .filter(|ex| editor_proc_overlap(&ex.process, proc_name))
+                                    .map(|ex| ex.path.as_str())
+                                    .collect();
+                                badge(
+                                    ui,
+                                    &format!("{} → {}", proc_name, paths.join(", ")),
+                                    Color32::from_rgb(220, 252, 231),
+                                    Color32::from_rgb(22, 78, 58),
+                                );
                             }
                         });
                         ui.end_row();
@@ -4238,12 +4282,14 @@ impl FileGuardApp {
 
                         // ---- paths
                         ui.label(RichText::new("Защищаемые объекты").size(13.5).strong().color(TEXT));
+                        ui.label(RichText::new("Можно добавить сразу несколько файлов или папок; отмеченные галочкой «профиль» объекты используются для предварительного разрешения приложениям.").size(11.5).color(MUTED));
                         ui.add_space(4.0);
                         if ed.rule.paths.is_empty() {
                             ui.label(RichText::new("Пути пока не добавлены — добавьте хотя бы один файл, папку или диск.").size(12.0).color(AMBER));
                         }
+                        let editor_paths = ed.rule.paths.clone();
                         let mut remove_path: Option<usize> = None;
-                        for (i, p) in ed.rule.paths.iter().enumerate() {
+                        for (i, p) in editor_paths.iter().enumerate() {
                             let (kfg, kbg) = kind_color(&p.kind);
                             Frame::NONE
                                 .fill(CARD)
@@ -4252,6 +4298,21 @@ impl FileGuardApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
+                                        let mut in_profile = ed.grant_paths.iter().any(|g| g.eq_ignore_ascii_case(&p.path));
+                                        if ui
+                                            .checkbox(&mut in_profile, "")
+                                            .on_hover_text("Включить объект в профиль доступа для выбранных приложений")
+                                            .changed()
+                                        {
+                                            if in_profile {
+                                                ed.grant_paths.push(p.path.clone());
+                                            } else {
+                                                ed.grant_paths.retain(|g| !g.eq_ignore_ascii_case(&p.path));
+                                            }
+                                        }
+                                        if in_profile {
+                                            badge(ui, "ПРОФИЛЬ", Color32::from_rgb(190, 242, 100), Color32::from_rgb(54, 83, 20));
+                                        }
                                         badge(ui, kind_name(&p.kind), kfg, kbg);
                                         let r = ui.add(egui::Label::new(RichText::new(&p.path).size(12.5).color(TEXT)).truncate());
                                         let _ = r.on_hover_text(&p.path);
@@ -4266,17 +4327,44 @@ impl FileGuardApp {
                         }
                         if let Some(i) = remove_path {
                             ed.rule.paths.remove(i);
+                            editor_prune_exceptions(&mut ed);
                         }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.add(ghost_button("Выбрать файл...")).clicked() {
-                                if let Some(p) = rfd::FileDialog::new().set_title("Выберите файл для защиты").pick_file() {
-                                    editor_add_path(&mut ed, &p.to_string_lossy(), "file");
+                            if ui.add(ghost_button("Выбрать файлы...")).clicked() {
+                                if let Some(paths) = rfd::FileDialog::new()
+                                    .set_title("Выберите один или несколько файлов для защиты")
+                                    .pick_files()
+                                {
+                                    let mut errs = Vec::new();
+                                    for p in paths {
+                                        if !editor_add_path(&mut ed, &p.to_string_lossy(), "file") {
+                                            if let Some(e) = ed.error.take() {
+                                                errs.push(e);
+                                            }
+                                        }
+                                    }
+                                    if !errs.is_empty() {
+                                        ed.error = Some(errs.join("; "));
+                                    }
                                 }
                             }
-                            if ui.add(ghost_button("Выбрать папку...")).clicked() {
-                                if let Some(p) = rfd::FileDialog::new().set_title("Выберите папку для защиты").pick_folder() {
-                                    editor_add_path(&mut ed, &p.to_string_lossy(), "folder");
+                            if ui.add(ghost_button("Выбрать папки...")).clicked() {
+                                if let Some(paths) = rfd::FileDialog::new()
+                                    .set_title("Выберите одну или несколько папок для защиты")
+                                    .pick_folders()
+                                {
+                                    let mut errs = Vec::new();
+                                    for p in paths {
+                                        if !editor_add_path(&mut ed, &p.to_string_lossy(), "folder") {
+                                            if let Some(e) = ed.error.take() {
+                                                errs.push(e);
+                                            }
+                                        }
+                                    }
+                                    if !errs.is_empty() {
+                                        ed.error = Some(errs.join("; "));
+                                    }
                                 }
                             }
                         });
@@ -4371,6 +4459,188 @@ impl FileGuardApp {
                                     .color(MUTED),
                             );
                         }
+
+                        // ---- preconfigured per-object access profiles
+                        if ed.rule.mode != FG_MODE_DENY_ALL {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Профили доступа (заранее разрешённые приложения)").size(13.5).strong().color(TEXT));
+                            ui.label(
+                                RichText::new("Отметьте один или несколько защищаемых объектов, добавьте одно или несколько приложений и нажмите «Дать доступ». Эти приложения смогут работать с отмеченными объектами без запроса; для остальных приложений действуют режим и списки правила. Профили не действуют в режиме «Запретить всем» и снимаются при добавлении приложения в чёрный список.")
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                            ui.add_space(4.0);
+
+                            let excs = ed.rule.exceptions.clone();
+                            let mut groups: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+                            for (idx, ex) in excs.iter().enumerate() {
+                                if let Some(g) = groups.iter_mut().find(|(p, _)| editor_proc_overlap(p, &ex.process)) {
+                                    g.1.push((idx, ex.path.clone()));
+                                } else {
+                                    groups.push((ex.process.clone(), vec![(idx, ex.path.clone())]));
+                                }
+                            }
+                            if groups.is_empty() {
+                                ui.label(RichText::new("Профилей пока нет: приложения, не перечисленные в правиле, получают отказ согласно режиму.").size(12.0).color(MUTED));
+                            }
+                            let mut remove_exc: Option<usize> = None;
+                            let mut remove_group: Option<String> = None;
+                            for (proc_name, items) in &groups {
+                                Frame::NONE
+                                    .fill(CARD)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(proc_name).size(12.5).strong().color(TEXT));
+                                            ui.label(RichText::new(format!("— объектов: {}", items.len())).size(11.5).color(MUTED));
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.small_button("Удалить профиль").clicked() {
+                                                    remove_group = Some(proc_name.clone());
+                                                }
+                                            });
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (idx, path) in items {
+                                                Frame::NONE
+                                                    .fill(PANEL)
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .inner_margin(Margin::symmetric(6, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(RichText::new(path).size(11.5).color(TEXT));
+                                                            if ui.small_button("×").on_hover_text("Убрать объект из профиля").clicked() {
+                                                                remove_exc = Some(*idx);
+                                                            }
+                                                        });
+                                                    });
+                                            }
+                                        });
+                                    });
+                                ui.add_space(3.0);
+                            }
+                            if let Some(idx) = remove_exc {
+                                if idx < ed.rule.exceptions.len() {
+                                    ed.rule.exceptions.remove(idx);
+                                }
+                                ed.error = None;
+                            } else if let Some(proc_name) = remove_group {
+                                ed.rule.exceptions.retain(|ex| !editor_proc_overlap(&ex.process, &proc_name));
+                                ed.error = None;
+                            }
+
+                            ui.add_space(4.0);
+                            let all_paths = ed.rule.paths.clone();
+                            ui.label(RichText::new(format!("1. Объекты для профиля — выбрано: {}", ed.grant_paths.len())).size(12.5).color(MUTED));
+                            if all_paths.is_empty() {
+                                ui.label(RichText::new("Сначала добавьте защищаемые объекты выше.").size(12.0).color(AMBER));
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    for p in &all_paths {
+                                        let mut on = ed.grant_paths.iter().any(|g| g.eq_ignore_ascii_case(&p.path));
+                                        if ui.checkbox(&mut on, &p.path).changed() {
+                                            if on {
+                                                ed.grant_paths.push(p.path.clone());
+                                            } else {
+                                                ed.grant_paths.retain(|g| !g.eq_ignore_ascii_case(&p.path));
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Отметить все объекты").clicked() {
+                                        ed.grant_paths = all_paths.iter().map(|p| p.path.clone()).collect();
+                                    }
+                                    if ui.small_button("Снять отметку").clicked() {
+                                        ed.grant_paths.clear();
+                                    }
+                                });
+                            }
+
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("2. Приложения профиля — выбрано: {}", ed.grant_processes.len())).size(12.5).color(MUTED));
+                            let selected_procs = ed.grant_processes.clone();
+                            let mut remove_grant: Option<usize> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                if selected_procs.is_empty() {
+                                    ui.label(RichText::new("Приложения пока не выбраны").size(12.0).color(MUTED));
+                                }
+                                for (i, p) in selected_procs.iter().enumerate() {
+                                    Frame::NONE
+                                        .fill(CARD)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 3))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(p).size(12.0).color(TEXT));
+                                                if ui.small_button("×").clicked() {
+                                                    remove_grant = Some(i);
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                            if let Some(i) = remove_grant {
+                                if i < ed.grant_processes.len() {
+                                    ed.grant_processes.remove(i);
+                                }
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add(ghost_button("Выбрать .exe...")).clicked() {
+                                    if let Some(paths) = rfd::FileDialog::new()
+                                        .set_title("Выберите одно или несколько приложений (.exe)")
+                                        .add_filter("Приложения", &["exe"])
+                                        .pick_files()
+                                    {
+                                        let mut errs = Vec::new();
+                                        for p in paths {
+                                            if !editor_add_grant_process(&mut ed, &p.to_string_lossy()) {
+                                                if let Some(e) = ed.error.take() {
+                                                    errs.push(e);
+                                                }
+                                            }
+                                        }
+                                        if !errs.is_empty() {
+                                            ed.error = Some(errs.join("; "));
+                                        }
+                                    }
+                                }
+                                if !ed.rule.processes.is_empty() && ui.add(ghost_button("Взять из списка правила")).clicked() {
+                                    let procs = ed.rule.processes.clone();
+                                    for p in procs {
+                                        if ed.grant_processes.len() >= 16 {
+                                            ed.error = Some("В профиле допустимо не более 16 приложений за раз".into());
+                                            break;
+                                        }
+                                        if !ed.grant_processes.iter().any(|g| editor_proc_overlap(g, &p)) {
+                                            ed.grant_processes.push(p);
+                                        }
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ed.new_grant_process)
+                                        .hint_text("chrome.exe или C:\\Program Files\\...\\app.exe")
+                                        .desired_width(360.0),
+                                );
+                                if ui.button("Добавить приложение").clicked() {
+                                    let raw = ed.new_grant_process.clone();
+                                    if editor_add_grant_process(&mut ed, &raw) {
+                                        ed.new_grant_process.clear();
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let can_grant = !ed.grant_paths.is_empty() && !ed.grant_processes.is_empty();
+                            let label = format!("3. Дать доступ выбранным ({} × {})", ed.grant_processes.len(), ed.grant_paths.len());
+                            if ui.add_enabled(can_grant, accent_button(&label)).clicked() {
+                                editor_add_profile(&mut ed);
+                            }
+                        }
                     });
 
                 if let Some(err) = ed.error.clone() {
@@ -4408,6 +4678,7 @@ impl FileGuardApp {
             return; // editor remains None
         }
         if save {
+            editor_prune_exceptions(&mut ed);
             if ed.rule.access_mask == 0 {
                 ed.error = Some("Выберите хотя бы одну операцию, на которую действует правило".into());
             } else if ed.rule.paths.is_empty() {
@@ -4502,8 +4773,8 @@ fn editor_add_path(ed: &mut RuleEditor, raw: &str, kind: &str) -> bool {
                 ed.error = Some("Такой путь уже добавлен в правило".into());
                 return false;
             }
-            if ed.rule.paths.len() >= 16 {
-                ed.error = Some("В одном правиле допустимо не более 16 путей".into());
+            if ed.rule.paths.len() >= FG_MAX_RULE_PATHS as usize {
+                ed.error = Some(format!("В одном правиле допустимо не более {FG_MAX_RULE_PATHS} путей"));
                 return false;
             }
             ed.rule.paths.push(PathEntry::new(norm.clone(), kind));
@@ -4518,6 +4789,144 @@ fn editor_add_path(ed: &mut RuleEditor, raw: &str, kind: &str) -> bool {
             false
         }
     }
+}
+
+/// GUI-side equivalent of the service's path-coverage check: true when the
+/// rule path covers `target` (exact object, its ADS or, when recursive, a
+/// descendant).
+fn editor_rule_path_covers(rule_path: &str, recursive: bool, target: &str) -> bool {
+    let r = rule_path.trim_end_matches('\\');
+    if r.is_empty() {
+        return false;
+    }
+    let prefix = target.get(..r.len()).map(|p| p.eq_ignore_ascii_case(r)).unwrap_or(false);
+    if !prefix {
+        return false;
+    }
+    if target.len() == r.len() {
+        return true;
+    }
+    match target.as_bytes().get(r.len()) {
+        Some(b':') => true,
+        Some(b'\\') => recursive,
+        _ => false,
+    }
+}
+
+/// Drops profile selections and exceptions that no longer belong to the
+/// edited rule's protected paths (after removing a path or disabling
+/// recursion).
+fn editor_prune_exceptions(ed: &mut RuleEditor) {
+    let recursive = ed.rule.recursive;
+    let paths: Vec<String> = ed.rule.paths.iter().map(|p| p.path.clone()).collect();
+    let covered = |target: &str| paths.iter().any(|p| editor_rule_path_covers(p, recursive, target));
+    ed.rule.exceptions.retain(|ex| covered(&ex.path));
+    ed.grant_paths.retain(|g| paths.iter().any(|p| p.eq_ignore_ascii_case(g)));
+}
+
+/// Mirrors the service's process-entry overlap rule so the editor can group
+/// profiles and prevent duplicate applications (full path or bare exe name).
+fn editor_proc_overlap(a: &str, b: &str) -> bool {
+    fn matches(entry: &str, process: &str) -> bool {
+        let e = entry.trim();
+        let p = process.trim();
+        if e.is_empty() || p.is_empty() {
+            return false;
+        }
+        if e.eq_ignore_ascii_case(p) {
+            return true;
+        }
+        if e.contains('\\') || e.contains('/') || e.contains(':') {
+            return false;
+        }
+        p.rsplit(['\\', '/']).next().map(|n| n.eq_ignore_ascii_case(e)).unwrap_or(false)
+    }
+    matches(a, b) || matches(b, a)
+}
+
+fn editor_normalize_process(raw: &str) -> Result<String, String> {
+    let t = raw.trim().trim_matches('"').trim();
+    if t.is_empty() {
+        return Err("Укажите имя или полный путь приложения".into());
+    }
+    if t.contains('\\') || t.contains('/') || t.contains(':') {
+        normalize_dos_path(t)
+    } else {
+        Ok(t.to_string())
+    }
+}
+
+/// Adds an application to the profile being composed in the editor.
+fn editor_add_grant_process(ed: &mut RuleEditor, raw: &str) -> bool {
+    let proc = match editor_normalize_process(raw) {
+        Ok(p) => p,
+        Err(e) => {
+            ed.error = Some(e);
+            return false;
+        }
+    };
+    if ed.grant_processes.iter().any(|p| editor_proc_overlap(p, &proc)) {
+        ed.error = Some(format!("Приложение «{proc}» уже выбрано для профиля"));
+        return false;
+    }
+    if ed.grant_processes.len() >= 16 {
+        ed.error = Some("В профиле допустимо не более 16 приложений за раз".into());
+        return false;
+    }
+    ed.grant_processes.push(proc);
+    ed.error = None;
+    true
+}
+
+/// Adds the cross product of the selected protected objects and selected
+/// applications as per-object rule exceptions.
+fn editor_add_profile(ed: &mut RuleEditor) -> bool {
+    if ed.rule.mode == FG_MODE_DENY_ALL {
+        ed.error = Some("Правило «Запретить всем» не поддерживает исключения: измените режим доступа".into());
+        return false;
+    }
+    editor_prune_exceptions(ed);
+    if ed.grant_paths.is_empty() {
+        ed.error = Some("Отметьте хотя бы один защищаемый объект для профиля".into());
+        return false;
+    }
+    if ed.grant_processes.is_empty() {
+        ed.error = Some("Добавьте хотя бы одно приложение для профиля".into());
+        return false;
+    }
+    let mut additions: Vec<RuleException> = Vec::new();
+    for proc_name in &ed.grant_processes {
+        if ed.rule.processes_deny.iter().any(|d| editor_proc_overlap(d, proc_name)) {
+            ed.error = Some(format!(
+                "Приложение «{proc_name}» внесено в чёрный список правила — сначала уберите его из чёрного списка"
+            ));
+            return false;
+        }
+        for path in &ed.grant_paths {
+            let dup = ed
+                .rule
+                .exceptions
+                .iter()
+                .chain(additions.iter())
+                .any(|ex| ex.path.eq_ignore_ascii_case(path) && editor_proc_overlap(&ex.process, proc_name));
+            if !dup {
+                additions.push(RuleException { process: proc_name.clone(), path: path.clone() });
+            }
+        }
+    }
+    if ed.rule.exceptions.len() + additions.len() > FG_MAX_EXCEPTIONS as usize {
+        ed.error = Some(format!("В правиле допустимо не более {FG_MAX_EXCEPTIONS} исключений доступа"));
+        return false;
+    }
+    if additions.is_empty() {
+        ed.error = Some("Такие профили доступа уже добавлены".into());
+        return false;
+    }
+    ed.rule.exceptions.extend(additions);
+    ed.grant_paths.clear();
+    ed.grant_processes.clear();
+    ed.error = None;
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -5205,5 +5614,141 @@ mod notif_tests {
         advance_notif_visibility(&mut q, 2, t0 + Duration::from_secs(600));
         assert!(q[1].leaving.is_none());
         assert!(q[1].visible_since.is_none());
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    fn editor_with(mode: u32, recursive: bool, paths: &[&str]) -> RuleEditor {
+        let mut rule = Rule::default();
+        rule.mode = mode;
+        rule.access_mask = FG_ACCESS_ALL;
+        rule.recursive = recursive;
+        rule.enabled = true;
+        for p in paths {
+            rule.paths.push(PathEntry::new(*p, "folder"));
+        }
+        RuleEditor {
+            kind: EditorKind::New,
+            rule,
+            new_process: String::new(),
+            manual_path: String::new(),
+            manual_kind: "folder".to_string(),
+            grant_paths: Vec::new(),
+            grant_processes: Vec::new(),
+            new_grant_process: String::new(),
+            error: None,
+            pending_op: None,
+        }
+    }
+
+    #[test]
+    fn rule_path_coverage_matches_service_semantics() {
+        assert!(editor_rule_path_covers(r"C:\Data", false, r"C:\Data"));
+        assert!(editor_rule_path_covers(r"C:\Data", false, r"C:\Data:stream"));
+        assert!(!editor_rule_path_covers(r"C:\Data", false, r"C:\Data\file.txt"));
+        assert!(editor_rule_path_covers(r"C:\Data", true, r"C:\Data\file.txt"));
+        assert!(editor_rule_path_covers(r"C:\Data", true, r"C:\Data\sub\deep.txt"));
+        assert!(!editor_rule_path_covers(r"C:\Data", true, r"C:\Database"));
+        assert!(editor_rule_path_covers(r"D:\", true, r"D:\file.txt"));
+    }
+
+    #[test]
+    fn process_entries_overlap_by_path_or_bare_name() {
+        let full = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        assert!(editor_proc_overlap("chrome.exe", full));
+        assert!(editor_proc_overlap(full, "CHROME.EXE"));
+        assert!(editor_proc_overlap(r"C:\A\chrome.exe", r"c:\a\CHROME.EXE"));
+        assert!(!editor_proc_overlap(r"C:\A\chrome.exe", r"C:\B\chrome.exe"));
+        assert!(!editor_proc_overlap("chrome.exe", "chrome2.exe"));
+        assert!(!editor_proc_overlap("", "chrome.exe"));
+    }
+
+    #[test]
+    fn editor_paths_are_multi_added_and_limited() {
+        let mut ed = editor_with(FG_MODE_ALLOW_LISTED, true, &[]);
+        assert!(editor_add_path(&mut ed, "D:\\", "folder"));
+        assert_eq!(ed.rule.paths[0].kind, "disk");
+        assert_eq!(ed.rule.name, "Диск D:");
+        assert!(editor_add_path(&mut ed, r"c:\Data\", "folder"));
+        assert_eq!(ed.rule.paths[1].path, r"C:\Data");
+        assert_eq!(ed.rule.paths[1].kind, "folder");
+        assert!(!editor_add_path(&mut ed, r"C:\DATA", "folder"));
+        for i in 2..FG_MAX_RULE_PATHS {
+            assert!(editor_add_path(&mut ed, &format!(r"C:\Dir{i}"), "folder"));
+        }
+        assert_eq!(ed.rule.paths.len(), FG_MAX_RULE_PATHS);
+        assert!(!editor_add_path(&mut ed, r"C:\Overflow", "folder"));
+        assert!(ed.error.as_deref().unwrap_or("").contains("не более"));
+    }
+
+    #[test]
+    fn profile_adds_cross_product_of_selected_apps_and_paths() {
+        let mut ed = editor_with(FG_MODE_ALLOW_LISTED, true, &[r"C:\Data", r"C:\Data\Docs"]);
+        assert!(editor_add_grant_process(&mut ed, "chrome.exe"));
+        // A full path to the same executable is rejected as a duplicate.
+        assert!(!editor_add_grant_process(
+            &mut ed,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(editor_add_grant_process(
+            &mut ed,
+            r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        ));
+        assert_eq!(ed.grant_processes.len(), 2);
+        ed.grant_paths = vec![r"C:\Data".to_string(), r"C:\Data\Docs".to_string()];
+        assert!(editor_add_profile(&mut ed));
+        assert_eq!(ed.rule.exceptions.len(), 4);
+        assert!(ed.grant_paths.is_empty() && ed.grant_processes.is_empty());
+
+        // Repeating the same selection adds nothing and reports duplicates.
+        ed.grant_paths = vec![r"C:\Data".to_string(), r"C:\Data\Docs".to_string()];
+        ed.grant_processes = vec!["chrome.exe".to_string()];
+        assert!(!editor_add_profile(&mut ed));
+        assert_eq!(ed.rule.exceptions.len(), 4);
+        assert!(ed.error.as_deref().unwrap_or("").contains("уже добавлены"));
+    }
+
+    #[test]
+    fn profile_rejects_deny_all_mode_and_blacklisted_apps() {
+        let mut ed = editor_with(FG_MODE_DENY_ALL, true, &[r"C:\Data"]);
+        ed.grant_paths = vec![r"C:\Data".to_string()];
+        ed.grant_processes = vec!["chrome.exe".to_string()];
+        assert!(!editor_add_profile(&mut ed));
+        assert!(ed.error.as_deref().unwrap_or("").contains("Запретить всем"));
+
+        let mut ed = editor_with(FG_MODE_ALLOW_LISTED, true, &[r"C:\Data"]);
+        ed.rule.processes_deny = vec![r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()];
+        ed.grant_paths = vec![r"C:\Data".to_string()];
+        ed.grant_processes = vec!["chrome.exe".to_string()];
+        assert!(!editor_add_profile(&mut ed));
+        assert!(ed.rule.exceptions.is_empty());
+        assert!(ed.error.as_deref().unwrap_or("").contains("чёрный список"));
+    }
+
+    #[test]
+    fn pruning_drops_exceptions_outside_remaining_paths() {
+        let mut ed = editor_with(FG_MODE_ASK, false, &[r"C:\Data", r"C:\Data\Keep"]);
+        ed.rule.exceptions = vec![
+            RuleException { process: "a.exe".into(), path: r"C:\Data\x.txt".into() },
+            RuleException { process: "a.exe".into(), path: r"C:\Data\Keep\y.txt".into() },
+            RuleException { process: "a.exe".into(), path: r"C:\Data\Keep".into() },
+            RuleException { process: "a.exe".into(), path: r"C:\Data".into() },
+        ];
+        ed.grant_paths = vec![r"C:\Data".to_string(), r"C:\Other".to_string()];
+        editor_prune_exceptions(&mut ed);
+        let paths: Vec<&str> = ed.rule.exceptions.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec![r"C:\Data\Keep", r"C:\Data"]);
+        assert_eq!(ed.grant_paths, vec![r"C:\Data".to_string()]);
+
+        // With recursion disabled a folder path no longer covers descendants.
+        ed.rule.exceptions = vec![RuleException {
+            process: "a.exe".into(),
+            path: r"C:\Data\Keep\y.txt".into(),
+        }];
+        editor_prune_exceptions(&mut ed);
+        assert!(ed.rule.exceptions.is_empty());
     }
 }

@@ -1,4 +1,4 @@
-//! FileGuard driver <-> service ABI (v4).
+//! FileGuard driver <-> service ABI (v5).
 //!
 //! The layout of every `#[repr(C)]` structure in this module MUST stay in
 //! sync with `driver/FileGuardFilter/fg_abi.h`. The unit tests at the bottom
@@ -11,10 +11,13 @@
 //! `FG_CMD_CLEAR_EXCEPTIONS`): a `(rule, process, path)` triple explicitly
 //! allowed by the user in the notification window overrides the rule's
 //! process lists and mode (except deny-all).
+//! v5: a directory rename that would move a protected path (the renamed
+//! directory is the protected object itself or a strict ancestor of it) is
+//! denied with `FG_REASON_PROTECTED_ANCESTOR` when the rule covers renaming.
 
 // ---- Limits ---------------------------------------------------------------
 
-pub const FG_ABI_VERSION: u32 = 4;
+pub const FG_ABI_VERSION: u32 = 5;
 pub const FG_MAX_PATH: usize = 520;
 /// `SECURITY_MAX_SID_SIZE`.
 pub const FG_MAX_SID: usize = 68;
@@ -80,6 +83,8 @@ pub const FG_REASON_NOT_LISTED: u32 = 2;
 pub const FG_REASON_PROCESS_DENIED: u32 = 3;
 pub const FG_REASON_ASK: u32 = 4;
 pub const FG_REASON_NOT_TRUSTED: u32 = 5;
+/// The renamed directory is a protected object or contains one.
+pub const FG_REASON_PROTECTED_ANCESTOR: u32 = 6;
 
 // ---- Event flags ----------------------------------------------------------
 
@@ -392,7 +397,7 @@ mod tests {
 
     #[test]
     fn abi_layout_matches_driver_header() {
-        assert_eq!(FG_ABI_VERSION, 4);
+        assert_eq!(FG_ABI_VERSION, 5);
         assert_eq!(size_of::<FgHeader>(), 8);
         assert_eq!(size_of::<FgSetEnabled>(), 12);
         assert_eq!(size_of::<FgDelRule>(), 12);

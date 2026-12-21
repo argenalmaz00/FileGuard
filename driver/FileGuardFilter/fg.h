@@ -36,6 +36,14 @@ FG_EVAL_RESULT FgEvaluateAccess(
     _In_ ULONG ProcessId,
     _In_ ULONG ThreadId);
 
+/* v5: denies renaming a directory that is itself a protected path or a
+ * strict ancestor of a protected path of an enabled rule covering RENAME. */
+FG_EVAL_RESULT FgEvaluateProtectedRename(
+    _In_ PUNICODE_STRING SourcePath,
+    _In_ PEPROCESS Requestor,
+    _In_ ULONG ProcessId,
+    _In_ ULONG ThreadId);
+
 NTSTATUS FgSetRule(_In_ const FG_SET_RULE *Req);
 NTSTATUS FgDeleteRule(_In_ ULONG RuleId);
 NTSTATUS FgSetRuleProcs(_In_ const FG_SET_PROCS *Req);

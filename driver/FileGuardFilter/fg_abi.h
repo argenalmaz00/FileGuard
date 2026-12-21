@@ -1,5 +1,5 @@
 /*
- * FileGuard driver <-> service ABI (v4).
+ * FileGuard driver <-> service ABI (v5).
  * v2: FG_EVENT carries the acting user's binary SID (subject context at the
  * time of the request).
  * v3: per-rule explicit deny list (FG_CMD_SET_DENY_PROCS). A process on the
@@ -8,12 +8,14 @@
  * v4: per-object exceptions (FG_CMD_ADD_EXCEPTION / FG_CMD_CLEAR_EXCEPTIONS).
  * A matching (rule, process, path) exception allows the request regardless
  * of the rule's process lists and mode (except deny-all).
+ * v5: protection against moving protected paths by renaming an ancestor
+ * directory: FG_REASON_PROTECTED_ANCESTOR.
  * Keep in sync with crates/fileguard-protocol/src/abi.rs
  */
 #ifndef FG_ABI_H
 #define FG_ABI_H
 
-#define FG_ABI_VERSION          4
+#define FG_ABI_VERSION          5
 #define FG_MAX_PATH             520
 #define FG_MAX_SID              68   /* SECURITY_MAX_SID_SIZE */
 #define FG_MAX_RULE_PATHS       8
@@ -68,6 +70,8 @@
 #define FG_REASON_PROCESS_DENIED 3u
 #define FG_REASON_ASK           4u
 #define FG_REASON_NOT_TRUSTED   5u
+/* The renamed directory is a protected object or a strict ancestor of one. */
+#define FG_REASON_PROTECTED_ANCESTOR 6u
 
 /* Event flags */
 #define FG_EVENT_FLAG_NEEDS_CONFIRMATION 0x00000001u

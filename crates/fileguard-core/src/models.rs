@@ -20,6 +20,16 @@ impl PathEntry {
     }
 }
 
+/// Per-object exception preconfigured in a rule: the application (full exe
+/// path or bare image name) is allowed to access the protected object at
+/// `path` even though the rule's lists/mode would deny it. Stored in
+/// `rule_exceptions` and pushed to the driver as `(rule, process, path)`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct RuleException {
+    pub process: String,
+    pub path: String,
+}
+
 /// Access rule as stored in SQLite and edited in the GUI.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -41,6 +51,9 @@ pub struct Rule {
     /// denied with `PROCESS_DENIED` regardless of the rule mode. Filled by
     /// the "В чёрный список" action of the notification window.
     pub processes_deny: Vec<String>,
+    /// Preconfigured per-object access profiles (notification-window
+    /// exceptions can also be added at runtime). Ignored for deny-all mode.
+    pub exceptions: Vec<RuleException>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -198,6 +211,7 @@ pub fn reason_name(reason: u32) -> &'static str {
         FG_REASON_PROCESS_DENIED => "Процесс в списке запрещённых",
         FG_REASON_ASK => "Требуется подтверждение пользователя",
         FG_REASON_NOT_TRUSTED => "Процесс не является доверенным",
+        FG_REASON_PROTECTED_ANCESTOR => "Переименование папки с защищённым объектом",
         _ => "Другая причина",
     }
 }

@@ -192,6 +192,18 @@ impl Storage {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(map_err)?;
         rule.processes_deny = deny;
+
+        let mut est = conn
+            .prepare("SELECT process, path FROM rule_exceptions WHERE rule_id = ?1 ORDER BY ord")
+            .map_err(map_err)?;
+        let exceptions = est
+            .query_map(params![rule.id], |r| {
+                Ok(RuleException { process: r.get::<_, String>(0)?, path: r.get::<_, String>(1)? })
+            })
+            .map_err(map_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_err)?;
+        rule.exceptions = exceptions;
         Ok(())
     }
 
@@ -214,6 +226,7 @@ impl Storage {
                     paths: Vec::new(),
                     processes: Vec::new(),
                     processes_deny: Vec::new(),
+                    exceptions: Vec::new(),
                 })
             })
             .map_err(map_err)?
@@ -244,6 +257,7 @@ impl Storage {
                         paths: Vec::new(),
                         processes: Vec::new(),
                         processes_deny: Vec::new(),
+                        exceptions: Vec::new(),
                     })
                 },
             )
@@ -259,6 +273,7 @@ impl Storage {
         conn.execute("DELETE FROM rule_paths WHERE rule_id = ?1", params![rule.id]).map_err(map_err)?;
         conn.execute("DELETE FROM rule_processes WHERE rule_id = ?1", params![rule.id]).map_err(map_err)?;
         conn.execute("DELETE FROM rule_deny_processes WHERE rule_id = ?1", params![rule.id]).map_err(map_err)?;
+        conn.execute("DELETE FROM rule_exceptions WHERE rule_id = ?1", params![rule.id]).map_err(map_err)?;
         for (i, p) in rule.paths.iter().enumerate() {
             conn.execute(
                 "INSERT INTO rule_paths(rule_id, ord, path, kind) VALUES(?1, ?2, ?3, ?4)",
@@ -277,6 +292,13 @@ impl Storage {
             conn.execute(
                 "INSERT INTO rule_deny_processes(rule_id, ord, process) VALUES(?1, ?2, ?3)",
                 params![rule.id, i as i64, p],
+            )
+            .map_err(map_err)?;
+        }
+        for (i, e) in rule.exceptions.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO rule_exceptions(rule_id, ord, process, path) VALUES(?1, ?2, ?3, ?4)",
+                params![rule.id, i as i64, e.process, e.path],
             )
             .map_err(map_err)?;
         }

@@ -235,6 +235,32 @@ static BOOLEAN FgPathMatches(_In_ PCUNICODE_STRING Target, _In_ PCUNICODE_STRING
     return FALSE;
 }
 
+/* TRUE when `Ancestor` is a strict directory ancestor of `Descendant`:
+ * `Ancestor` is a case-insensitive prefix of `Descendant` ending at a
+ * backslash boundary. Trailing backslashes of the ancestor are ignored. */
+static BOOLEAN FgPathIsStrictAncestor(_In_ PCUNICODE_STRING Ancestor, _In_ PCUNICODE_STRING Descendant)
+{
+    ULONG alen, dlen, i;
+
+    if (Ancestor->Buffer == NULL || Descendant->Buffer == NULL) {
+        return FALSE;
+    }
+    alen = Ancestor->Length / sizeof(WCHAR);
+    dlen = Descendant->Length / sizeof(WCHAR);
+    while (alen > 1 && Ancestor->Buffer[alen - 1] == L'\\') {
+        alen--;
+    }
+    if (alen == 0 || alen >= dlen) {
+        return FALSE;
+    }
+    for (i = 0; i < alen; i++) {
+        if (!FgCharEqualCI(Ancestor->Buffer[i], Descendant->Buffer[i])) {
+            return FALSE;
+        }
+    }
+    return Descendant->Buffer[alen] == L'\\';
+}
+
 /* Must be called with g_RuleLock held (shared or exclusive). */
 static BOOLEAN FgFindRuleLocked(
     _In_ PCUNICODE_STRING Target,
@@ -602,6 +628,79 @@ FG_EVAL_RESULT FgEvaluateAccess(
     FgRecordEvent(Operation, RequestedMask, &res, TargetPath, imagePath, ProcessId, ThreadId);
 
     if (imageAllocated && imagePath != NULL) {
+        ExFreePool(imagePath);
+    }
+    return res;
+}
+
+/*
+ * v5: a rename moves the source directory together with everything below it.
+ * If the source is a strict ancestor of a path protected by an enabled rule
+ * that covers FG_ACCESS_RENAME, allowing the rename would move the protected
+ * object to a new path where the rule no longer matches it. Such a rename is
+ * denied regardless of the rule mode, process lists or exceptions; the
+ * protected path itself is already evaluated by FgEvaluateAccess.
+ */
+FG_EVAL_RESULT FgEvaluateProtectedRename(
+    _In_ PUNICODE_STRING SourcePath,
+    _In_ PEPROCESS Requestor,
+    _In_ ULONG ProcessId,
+    _In_ ULONG ThreadId)
+{
+    FG_EVAL_RESULT res;
+    PUNICODE_STRING imagePath = NULL;
+    BOOLEAN haveImage;
+    ULONG i, j;
+    ULONG bestLen = 0;
+    ULONG bestRuleId = 0;
+
+    res.Decision = FG_DECISION_ALLOW;
+    res.Reason = FG_REASON_NONE;
+    res.RuleId = 0;
+    res.Flags = 0;
+
+    if (SourcePath == NULL || SourcePath->Buffer == NULL || SourcePath->Length == 0 ||
+        g_Enabled == 0) {
+        return res;
+    }
+
+    ExAcquirePushLockShared(&g_RuleLock);
+    if (g_RuleCount == 0) {
+        ExReleasePushLockShared(&g_RuleLock);
+        return res;
+    }
+    for (i = 0; i < FG_MAX_RULES; i++) {
+        FG_RULE_ENTRY *rule = &g_Rules[i];
+        if (!rule->Used || (rule->Flags & FG_RULE_FLAG_ENABLED) == 0 ||
+            (rule->AccessMask & FG_ACCESS_RENAME) == 0) {
+            continue;
+        }
+        for (j = 0; j < rule->PathCount && j < FG_MAX_RULE_PATHS; j++) {
+            UNICODE_STRING *p = &rule->Paths[j];
+            if (p->Buffer == NULL || p->Length == 0) {
+                continue;
+            }
+            if (FgPathIsStrictAncestor(SourcePath, p) &&
+                (bestRuleId == 0 || p->Length > bestLen)) {
+                bestLen = p->Length;
+                bestRuleId = rule->Id;
+            }
+        }
+    }
+    ExReleasePushLockShared(&g_RuleLock);
+
+    if (bestRuleId == 0) {
+        return res;
+    }
+
+    res.Decision = FG_DECISION_DENY;
+    res.Reason = FG_REASON_PROTECTED_ANCESTOR;
+    res.RuleId = bestRuleId;
+
+    haveImage = FgGetProcessImagePath(Requestor, &imagePath);
+    FgRecordEvent(FG_OP_SET_INFO, FG_ACCESS_RENAME, &res, SourcePath,
+                  haveImage ? imagePath : NULL, ProcessId, ThreadId);
+    if (haveImage && imagePath != NULL) {
         ExFreePool(imagePath);
     }
     return res;
