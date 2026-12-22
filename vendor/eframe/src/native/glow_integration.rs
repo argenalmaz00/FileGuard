@@ -143,6 +143,8 @@ struct Viewport {
     deferred_commands: Vec<egui::viewport::ViewportCommand>,
     info: ViewportInfo,
     actions_requested: Vec<egui_winit::ActionRequested>,
+    // Windows deferred popups start hidden until their first back buffer is ready.
+    show_after_swap: bool,
 
     /// Any not yet applied deltas for this viewport.
     pending_delta: TexturesDelta,
@@ -693,7 +695,7 @@ impl GlowWinitRunning<'_> {
 
             // A hidden window is not painted, since nothing would be shown — unless someone
             // wants the pixels anyway, e.g. to screenshot an app that is in the background:
-            let is_visible = viewport.info.visible().unwrap_or(true)
+            let is_visible = viewport.show_after_swap || viewport.info.visible().unwrap_or(true)
                 || viewport
                     .actions_requested
                     .iter()
@@ -781,7 +783,9 @@ impl GlowWinitRunning<'_> {
             .clear_color(&self.integration.egui_ctx.global_style().visuals);
 
         let has_many_viewports = self.glutin.borrow().viewports.len() > 1;
-        let clear_before_update = !has_many_viewports; // HACK: for some reason, an early clear doesn't "take" on Mac with multiple viewports.
+        // On Windows, prepare the UI before clearing. Keep clear/draw/swap together
+        // even on the frame that creates a second native surface.
+        let clear_before_update = !cfg!(target_os = "windows") && !has_many_viewports; // HACK: for some reason, an early clear doesn't "take" on Mac with multiple viewports.
 
         if is_visible && clear_before_update {
             // clear before we call update, so users can paint between clear-color and egui windows:
@@ -956,9 +960,6 @@ impl GlowWinitRunning<'_> {
                     }
                 }
 
-                // FileGuard local patch: honour `ViewportBuilder::with_visible(false)`
-                // instead of forcing the window visible after the first frame.
-                integration.post_rendering(&window, viewport.builder.visible != Some(false));
             }
 
             {
@@ -978,6 +979,15 @@ impl GlowWinitRunning<'_> {
                 window.pre_present_notify();
                 gl_surface.swap_buffers(context)?;
                 frame_timer.resume();
+            }
+
+            // First show must follow presentation, including for the root window.
+            if viewport_id == ViewportId::ROOT {
+                integration.post_rendering(&window, viewport.builder.visible != Some(false));
+            } else if std::mem::take(&mut viewport.show_after_swap)
+                && viewport.builder.visible != Some(false)
+            {
+                window.set_visible(true);
             }
 
             // give it time to settle:
@@ -1347,6 +1357,7 @@ impl GlutinWindowContext {
                 deferred_commands: vec![],
                 info: viewport_info,
                 actions_requested: Default::default(),
+                show_after_swap: false,
                 pending_delta: Default::default(),
                 viewport_ui_cb: None,
                 gl_surface: None,
@@ -1413,12 +1424,24 @@ impl GlutinWindowContext {
             window
         } else {
             log::debug!("Creating a window for viewport {viewport_id:?}");
+            let mut builder = viewport.builder.clone();
+            viewport.show_after_swap = cfg!(target_os = "windows")
+                && viewport_id != ViewportId::ROOT
+                && viewport.viewport_ui_cb.is_some()
+                && builder.visible != Some(false)
+                && builder.active == Some(false);
+            if viewport.show_after_swap {
+                builder.visible = Some(false);
+            }
             let (window, viewport_info) = create_window_for_viewport(
                 &self.egui_ctx,
                 &self.gl_config,
-                &viewport.builder,
+                &builder,
                 event_loop,
             )?;
+            if viewport.show_after_swap {
+                window.request_redraw();
+            }
             viewport.info = viewport_info;
             viewport.window.insert(window)
         };
@@ -1672,6 +1695,7 @@ fn initialize_or_update_viewport<'a>(
                 deferred_commands: vec![],
                 info: Default::default(),
                 actions_requested: Default::default(),
+                show_after_swap: false,
                 pending_delta: Default::default(),
                 viewport_ui_cb,
                 window: None,
